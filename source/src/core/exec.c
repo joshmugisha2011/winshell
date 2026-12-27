@@ -223,27 +223,40 @@ static const char *pathext(void) {
     return buf;
 }
 
+/* 0: 不存在或是目录；1: 存在且可执行；2: 存在但没有任何执行位。
+ * 执行位与 ls/stat/chmod 同源：chmod 去掉 x 后 .exe 也不能再启动。 */
+static int exec_candidate_state(const char *path) {
+    if (!path || !*path || !ws_file_exists(path) || ws_is_dir(path)) return 0;
+    return ws_file_executable(path) ? 1 : 2;
+}
+
 /* 按 PATH 查找可执行文件（不查 hash 缓存）。规则：
  *   - 名字含 / 或 \\ 时按路径直接判断，不查 PATH；
- *   - 依次尝试原样、.exe、.com、.bat、.cmd（PATHEXT 的子集）；
- *   - 命中目录或无执行权限的候选时跳过，继续找下一个；
- *   - 全部失败返回 NULL，由调用方给出 127 与“command not found”。
+ *   - 依次尝试原样、PATHEXT 各项（典型为 .com;.exe;.bat;.cmd）；
+ *   - 命中目录或无执行位的候选时跳过，继续找下一个；若最后没找到，
+ *     但路径上确实存在无执行位的候选，通过 denied 区分 Permission denied；
+ *   - 全部失败返回 NULL，由调用方给出 127 或 126。
  * 返回的是新分配的 Win32 路径，调用方负责 xfree。
  */
-char *find_executable_raw(shell *sh, const char *name) {
+static char *find_executable_raw_ex(shell *sh, const char *name, int *denied) {
+    if (denied) *denied = 0;
     if (!name || !*name) return NULL;
     if (has_path_sep(name)) {
-        if (ws_file_exists(name)) return xstrdup(name);
+        int st = exec_candidate_state(name);
+        if (st == 1) return xstrdup(name);
+        if (st == 2 && denied) *denied = 1;
         char *copy = xstrdup(pathext());
         char *save = NULL;
         for (char *e = ws_strtok(copy, ";", &save); e; e = ws_strtok(NULL, ";", &save)) {
             size_t len = strlen(name) + strlen(e) + 1;
             char *cand = (char *)xmalloc(len);
             snprintf(cand, len, "%s%s", name, e);
-            if (ws_file_exists(cand)) {
+            st = exec_candidate_state(cand);
+            if (st == 1) {
                 xfree(copy);
                 return cand;
             }
+            if (st == 2 && denied) *denied = 1;
             xfree(cand);
         }
         xfree(copy);
@@ -259,9 +272,16 @@ char *find_executable_raw(shell *sh, const char *name) {
         while (*dir == ' ') dir++;
         if (!*dir) continue;
         char *base = path_join(dir, name);
-        if (strchr(name, '.') && ws_file_exists(base)) {
-            result = base;
-            break;
+        int st;
+        if (strchr(name, '.')) {
+            st = exec_candidate_state(base);
+            if (st == 1) {
+                result = base;
+                break;
+            }
+            if (st == 2 && denied) *denied = 1;
+            xfree(base);
+            continue;
         }
         char *ecopy = xstrdup(pathext());
         char *esave = NULL;
@@ -269,10 +289,12 @@ char *find_executable_raw(shell *sh, const char *name) {
             size_t len = strlen(base) + strlen(e) + 1;
             char *cand = (char *)xmalloc(len);
             snprintf(cand, len, "%s%s", base, e);
-            if (ws_file_exists(cand)) {
+            st = exec_candidate_state(cand);
+            if (st == 1) {
                 result = cand;
                 break;
             }
+            if (st == 2 && denied) *denied = 1;
             xfree(cand);
         }
         xfree(ecopy);
@@ -285,14 +307,33 @@ char *find_executable_raw(shell *sh, const char *name) {
     return result;
 }
 
-/* 先查 hash 缓存，再退回逐目录搜索；名字含路径分隔符时始终直接访问文件系统。 */
-char *find_executable(shell *sh, const char *name) {
+char *find_executable_raw(shell *sh, const char *name) {
+    return find_executable_raw_ex(sh, name, NULL);
+}
+
+/* 先查 hash 缓存，再退回逐目录搜索；缓存里的路径若被 chmod 去掉执行位，
+   丢弃缓存并重新按 PATH 找，避免旧的 hash 绕过权限检查。 */
+static char *find_executable_with_denied(shell *sh, const char *name, int *denied) {
+    if (denied) *denied = 0;
     if (!name || !*name) return NULL;
+    int cached_denied = 0;
     if (!has_path_sep(name)) {
         const char *cached = hash_lookup_path(sh, name);
-        if (cached) return xstrdup(cached);
+        if (cached) {
+            int st = exec_candidate_state(cached);
+            if (st == 1) return xstrdup(cached);
+            if (st == 2) cached_denied = 1;
+            hash_delete(sh, name);
+        }
     }
-    return find_executable_raw(sh, name);
+    int raw_denied = 0;
+    char *result = find_executable_raw_ex(sh, name, &raw_denied);
+    if (!result && denied) *denied = raw_denied || cached_denied;
+    return result;
+}
+
+char *find_executable(shell *sh, const char *name) {
+    return find_executable_with_denied(sh, name, NULL);
 }
 
 /* Enumerate every PATH hit for `which -a`.  The single-result lookup above
@@ -315,7 +356,7 @@ void find_all_executables(shell *sh, const char *name, strvec *out) {
         if (!*dir) continue;
         char *base = path_join(dir, name);
         if (has_dot) {
-            if (ws_file_exists(base)) sv_push_own(out, base);
+            if (exec_candidate_state(base) == 1) sv_push_own(out, base);
             else xfree(base);
             continue;
         }
@@ -325,7 +366,7 @@ void find_all_executables(shell *sh, const char *name, strvec *out) {
             size_t len = strlen(base) + strlen(e) + 1;
             char *cand = (char *)xmalloc(len);
             snprintf(cand, len, "%s%s", base, e);
-            if (ws_file_exists(cand)) sv_push_own(out, cand);
+            if (exec_candidate_state(cand) == 1) sv_push_own(out, cand);
             else xfree(cand);
         }
         xfree(ecopy);
@@ -397,8 +438,23 @@ static wchar_t *build_env_block(shell *sh) {
 
 int spawn_external(shell *sh, char **argv, HANDLE in, HANDLE outh, HANDLE errh, int wait,
                    DWORD *pid_out, HANDLE *proc_out) {
-    char *exe = find_executable(sh, argv[0]);
-    if (!exe) return 127;
+    int denied = 0;
+    char *exe = find_executable_with_denied(sh, argv[0], &denied);
+    if (!exe) {
+        if (denied) {
+            errf("winshell: %s: Permission denied\n", argv[0]);
+            return 126;
+        }
+        return 127;
+    }
+    /* chmod 去掉 x 之后即使 hash 命中也不能启动；只在真正 CreateProcess 前
+       再确认一次，避免查找与启动之间的权限变化。 */
+    if (!ws_file_executable(exe) || ws_is_dir(exe)) {
+        if (!has_path_sep(argv[0])) hash_delete(sh, argv[0]);
+        errf("winshell: %s: Permission denied\n", argv[0]);
+        xfree(exe);
+        return 126;
+    }
     int cacheable = !has_path_sep(argv[0]);
     if (cacheable) hash_record_exec(sh, argv[0], exe);
 

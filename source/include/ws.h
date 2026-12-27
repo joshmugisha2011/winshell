@@ -162,7 +162,7 @@ static inline int ws_wputenv(const wchar_t *name, const wchar_t *value) {
 }
 
 #ifndef WS_VERSION
-#define WS_VERSION "1.3.5"
+#define WS_VERSION "1.3.6"
 #endif
 
 /* ------------------------------------------------------------------ memory */
@@ -359,6 +359,12 @@ int ws_is_dir(const char *path);
 int ws_is_named_pipe_path(const char *path);
 unsigned long long ws_file_size(const char *path);
 int ws_entry_info(const char *path, direntry *e);
+/* POSIX-style permission bits: NTFS ADS :winshell.mode when present, otherwise
+   inferred from attributes, umask and the executable extension.  `e` may be
+   NULL; the executable bit gates CreateProcess in find_executable/spawn. */
+unsigned ws_mode_bits(const char *path, const direntry *e);
+int ws_mode_store_write(const char *path, unsigned bits);
+int ws_file_executable(const char *path); /* exists and has any x bit (directories included) */
 int ws_glob(const char *pattern, strvec *out);     /* pathname expansion */
 
 /* ---------------------------------------------------- identity and umask */

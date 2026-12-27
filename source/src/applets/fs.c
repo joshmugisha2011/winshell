@@ -80,107 +80,13 @@ static int ls_cmp_size(const void *a, const void *b) {
     return strcmp(x->name, y->name);
 }
 
-/* Windows 没有 POSIX mode 位，只有只读/可执行这类粗粒度信息。为了 `chmod 640 f`
-   之后 `stat -c %a f`、`ls -l` 能看见 640，把 chmod 的结果存进 NTFS 备用数据流
-   `file:winshell.mode`（4 位八进制文本）。ADS 随文件一起重命名/删除，FAT、网络盘
-   等不支持 ADS 的卷上写入会失败，此时安静退化为只读位映射。 */
-#define WS_MODE_STREAM L":winshell.mode"
-
-static wchar_t *mode_stream_path(const char *path) {
-    wchar_t *w = path_to_win(path);
-    if (!w) return NULL;
-    /* 必须先转成绝对路径再拼数据流名：否则 "a" 这种单字母目录会变成
-       "a:winshell.mode"，Windows 把 "a:" 当成盘符相对路径，写入就丢了 */
-    DWORD need = GetFullPathNameW(w, 0, NULL, NULL);
-    if (need == 0) {
-        xfree(w);
-        return NULL;
-    }
-    wchar_t *abs = (wchar_t *)xmalloc(((size_t)need + 16) * sizeof(wchar_t));
-    if (GetFullPathNameW(w, need + 16, abs, NULL) == 0) {
-        xfree(w);
-        xfree(abs);
-        return NULL;
-    }
-    xfree(w);
-    ws_wcscat(abs, (size_t)need + 16, WS_MODE_STREAM);
-    return abs;
-}
-
-static int mode_store_read(const char *path, unsigned *bits) {
-    if (!path || !*path) return 0;
-    wchar_t *full = mode_stream_path(path);
-    if (!full) return 0;
-    HANDLE h = CreateFileW(full, GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    xfree(full);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    char buf[16];
-    DWORD got = 0;
-    int ok = ReadFile(h, buf, sizeof(buf) - 1, &got, NULL) != 0 && got > 0;
-    CloseHandle(h);
-    if (!ok) return 0;
-    buf[got] = 0;
-    char *end = NULL;
-    unsigned long v = strtoul(buf, &end, 8);
-    if (end == buf || v > 07777UL) return 0;
-    *bits = (unsigned)v;
-    return 1;
-}
-
-static int mode_store_write(const char *path, unsigned bits) {
-    if (!path || !*path) return 0;
-    wchar_t *full = mode_stream_path(path);
-    if (!full) return 0;
-    /* 刚建出来的目录偶尔正被索引/杀毒扫，共享冲突会持续几毫秒，重试几次即可 */
-    HANDLE h = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 5; attempt++) {
-        h = CreateFileW(full, GENERIC_WRITE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                        CREATE_ALWAYS, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-        if (h != INVALID_HANDLE_VALUE) break;
-        Sleep(2);
-    }
-    xfree(full);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    char buf[8];
-    int n = snprintf(buf, sizeof(buf), "%04o\n", bits & 07777u);
-    DWORD wrote = 0;
-    int ok = n > 0 && WriteFile(h, buf, (DWORD)n, &wrote, NULL) != 0;
-    CloseHandle(h);
-    return ok;
-}
-
-/* the one source of truth for permission bits: ls -l, stat and chmod must agree */
-static unsigned long mode_bits_of(const char *path, const direntry *e) {
-    unsigned stored = 0;
-    if (mode_store_read(path, &stored)) return stored & 07777UL;
-    int ro = (e->attrs & FILE_ATTRIBUTE_READONLY) ? 1 : 0;
-    int exe = 0;
-    if (e->name) {
-        const char *dot = strrchr(e->name, '.');
-        if (dot && (ws_strcasecmp(dot, ".exe") == 0 || ws_strcasecmp(dot, ".bat") == 0 ||
-                    ws_strcasecmp(dot, ".cmd") == 0 || ws_strcasecmp(dot, ".com") == 0))
-            exe = 1;
-    }
-    /* 没有 ADS 记录（目录不支持 ADS，或卷不支持）时按创建默认值 + umask 推算，
-       文件恒可读，可执行由扩展名或目录推断 */
-    unsigned long base = e->is_dir ? (0777u & ~ws_umask_get()) : (0666u & ~ws_umask_get());
-    if (ro) base &= ~0222UL;
-    /* 主体总得能读（目录还要能进），其余位老老实实按 umask 推导 */
-    base |= e->is_dir ? 0500UL : 0400UL;
-    if (exe || e->is_dir) {
-        if (base & 0400) base |= 0100;
-        if (base & 0040) base |= 0010;
-        if (base & 0004) base |= 0001;
-    }
-    return base;
-}
+/* 权限位与执行检查同源：util.c 的 ws_mode_bits() 读取 NTFS 备用数据流
+   `file:winshell.mode`，没有记录时按只读属性、umask 与可执行扩展名推算。
+   exec.c 在查找/启动外部程序时也调用同一个函数检查 x 位。 */
 
 static void mode_str(const char *path, const direntry *e, char out[12]) {
     static const char rwx[] = "rwx";
-    unsigned long bits = mode_bits_of(path, e);
+    unsigned long bits = ws_mode_bits(path, e);
     out[0] = e->is_dir ? 'd' : (e->is_link ? 'l' : '-');
     for (int k = 0; k < 9; k++) out[1 + k] = (bits & (1UL << (8 - k))) ? rwx[k % 3] : '-';
     out[10] = 0;
@@ -230,7 +136,7 @@ static char ls_mark(const lsopts *o, const char *path, const direntry *e) {
     if (o->classify) {
         if (e->is_link) return '@';
         if (e->is_dir) return '/';
-        if (mode_bits_of(path, e) & 0111UL) return '*';
+        if (ws_mode_bits(path, e) & 0111UL) return '*';
         return 0;
     }
     if (o->slash && e->is_dir) return '/';
@@ -1507,7 +1413,7 @@ int applet_mkdir(int argc, char **argv) {
                     } else if (verbose) {
                         outf("mkdir: created directory '%s'\n", sb_cstr(&part));
                     }
-                    if (ws_is_dir(sb_cstr(&part))) mode_store_write(sb_cstr(&part), (unsigned)want_mode);
+                    if (ws_is_dir(sb_cstr(&part))) ws_mode_store_write(sb_cstr(&part), (unsigned)want_mode);
                     xfree(w);
                 }
             }
@@ -1530,7 +1436,7 @@ int applet_mkdir(int argc, char **argv) {
             } else if (verbose) {
                 outf("mkdir: created directory '%s'\n", argv[i]);
             }
-            if (ws_is_dir(argv[i])) mode_store_write(argv[i], (unsigned)want_mode);
+            if (ws_is_dir(argv[i])) ws_mode_store_write(argv[i], (unsigned)want_mode);
             xfree(w);
         }
     }
@@ -1977,7 +1883,7 @@ static int apply_mode_bits(const char *path, int bits, int verbose) {
     }
     xfree(w);
     /* 完整 mode 存进 ADS，stat/ls 才看得见 640 这样的值 */
-    mode_store_write(path, (unsigned)bits);
+    ws_mode_store_write(path, (unsigned)bits);
     if (verbose) outf("mode of '%s' changed to %04o\n", path, bits);
     return 0;
 }
@@ -1991,7 +1897,7 @@ static int current_mode(const char *path) {
         e.is_dir = isdir;
         e.attrs = isdir ? FILE_ATTRIBUTE_DIRECTORY : 0;
     }
-    unsigned long bits = mode_bits_of(path, &e);
+    unsigned long bits = ws_mode_bits(path, &e);
     if (e.name) xfree(e.name);
     return isdir ? (int)(bits | 0111) : (int)bits;
 }
@@ -2360,7 +2266,7 @@ static int stat_fill(const char *path, statinfo *st, int deref) {
             e.attrs = FILE_ATTRIBUTE_REPARSE_POINT;
             e.is_dir = 0;
             e.is_link = 1;
-            st->mode = mode_bits_of(path, &e);
+            st->mode = ws_mode_bits(path, &e);
             mode_str(path, &e, st->modestr);
             xfree(e.name);
             ws_identity me;
@@ -2411,7 +2317,7 @@ static int stat_fill(const char *path, statinfo *st, int deref) {
     e.attrs = d.dwFileAttributes;
     e.is_dir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
     e.is_link = (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? 1 : 0;
-    st->mode = mode_bits_of(path, &e);
+    st->mode = ws_mode_bits(path, &e);
     mode_str(path, &e, st->modestr);
     xfree(e.name);
     st->is_dir = e.is_dir;

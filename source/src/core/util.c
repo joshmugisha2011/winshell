@@ -1765,6 +1765,127 @@ int ws_entry_info(const char *path, direntry *e) {
     return 0;
 }
 
+/* Windows 没有 POSIX mode 位，只有只读/可执行这类粗粒度信息。为了 chmod 640
+   之后 stat -c %a、ls -l 与执行检查看到同一组位，把 chmod 的结果存进 NTFS
+   备用数据流 `file:winshell.mode`（4 位八进制文本）。ADS 随文件一起重命名/
+   删除；FAT、网络盘等不支持 ADS 的卷上写入失败，退化为属性与扩展名推算。 */
+#define WS_MODE_STREAM L":winshell.mode"
+
+static wchar_t *ws_mode_stream_path(const char *path) {
+    wchar_t *w = path_to_win(path);
+    if (!w) return NULL;
+    /* 必须先转成绝对路径再拼数据流名：否则 "a" 这种单字母目录会变成
+       "a:winshell.mode"，Windows 把 "a:" 当成盘符相对路径，写入就丢了 */
+    DWORD need = GetFullPathNameW(w, 0, NULL, NULL);
+    if (need == 0) {
+        xfree(w);
+        return NULL;
+    }
+    wchar_t *abs = (wchar_t *)xmalloc(((size_t)need + 16) * sizeof(wchar_t));
+    if (GetFullPathNameW(w, need + 16, abs, NULL) == 0) {
+        xfree(w);
+        xfree(abs);
+        return NULL;
+    }
+    xfree(w);
+    ws_wcscat(abs, (size_t)need + 16, WS_MODE_STREAM);
+    return abs;
+}
+
+static int ws_mode_store_read(const char *path, unsigned *bits) {
+    if (!path || !*path) return 0;
+    wchar_t *full = ws_mode_stream_path(path);
+    if (!full) return 0;
+    HANDLE h = CreateFileW(full, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    xfree(full);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    char buf[16];
+    DWORD got = 0;
+    int ok = ReadFile(h, buf, sizeof(buf) - 1, &got, NULL) != 0 && got > 0;
+    CloseHandle(h);
+    if (!ok) return 0;
+    buf[got] = 0;
+    char *end = NULL;
+    unsigned long v = strtoul(buf, &end, 8);
+    if (end == buf || v > 07777UL) return 0;
+    *bits = (unsigned)v;
+    return 1;
+}
+
+int ws_mode_store_write(const char *path, unsigned bits) {
+    if (!path || !*path) return 0;
+    wchar_t *full = ws_mode_stream_path(path);
+    if (!full) return 0;
+    /* 刚建出来的目录偶尔正被索引/杀毒扫，共享冲突会持续几毫秒，重试几次即可 */
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        h = CreateFileW(full, GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        CREATE_ALWAYS, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        Sleep(2);
+    }
+    xfree(full);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    char buf[8];
+    int n = snprintf(buf, sizeof(buf), "%04o\n", bits & 07777u);
+    DWORD wrote = 0;
+    int ok = n > 0 && WriteFile(h, buf, (DWORD)n, &wrote, NULL) != 0;
+    CloseHandle(h);
+    return ok;
+}
+
+static const char *ws_mode_basename(const char *path) {
+    const char *b = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '/' || *p == '\\') b = p + 1;
+    return b;
+}
+
+/* the one source of truth for permission bits: ls -l, stat, chmod, test -x and
+   executable lookup/execution all agree on this value */
+unsigned ws_mode_bits(const char *path, const direntry *e) {
+    if (!path || !*path) return 0;
+    unsigned stored = 0;
+    if (ws_mode_store_read(path, &stored)) return stored & 07777UL;
+    direntry tmp;
+    if (!e) {
+        memset(&tmp, 0, sizeof(tmp));
+        if (ws_entry_info(path, &tmp) != 0) return 0;
+        e = &tmp;
+    }
+    int ro = (e->attrs & FILE_ATTRIBUTE_READONLY) ? 1 : 0;
+    int exe = 0;
+    const char *name = e->name ? e->name : ws_mode_basename(path);
+    const char *dot = strrchr(name, '.');
+    if (dot && (ws_strcasecmp(dot, ".exe") == 0 || ws_strcasecmp(dot, ".bat") == 0 ||
+                ws_strcasecmp(dot, ".cmd") == 0 || ws_strcasecmp(dot, ".com") == 0))
+        exe = 1;
+    /* 没有 ADS 记录（卷不支持 ADS 或从未 chmod）时按创建默认值 + umask 推算，
+       文件恒可读，可执行由扩展名或目录推断 */
+    unsigned long base = e->is_dir ? (0777u & ~ws_umask_get()) : (0666u & ~ws_umask_get());
+    if (ro) base &= ~0222UL;
+    /* 主体总得能读（目录还要能进），其余位老老实实按 umask 推导 */
+    base |= e->is_dir ? 0500UL : 0400UL;
+    if (exe || e->is_dir) {
+        if (base & 0400) base |= 0100;
+        if (base & 0040) base |= 0010;
+        if (base & 0004) base |= 0001;
+    }
+    return base;
+}
+
+int ws_file_executable(const char *path) {
+    if (!path || !*path) return 0;
+    wchar_t *w = path_to_win(path);
+    DWORD a = GetFileAttributesW(w);
+    xfree(w);
+    if (a == INVALID_FILE_ATTRIBUTES) return 0;
+    return (ws_mode_bits(path, NULL) & 0111UL) != 0;
+}
+
 /* FILETIME（1601 起、100ns）→ Unix 秒（1970 起）。先减 epoch 差再除，
  * 避免 64 位溢出；早于 1970 的时间返回负数。
  */

@@ -2185,10 +2185,9 @@ static int file_test(const char *op, const char *path) {
         return 1;
     }
     if (strcmp(op, "-x") == 0) {
-        if (!exists) return 0;
-        const char *ext = strrchr(path, '.');
-        return ext && (ws_strcasecmp(ext, ".exe") == 0 || ws_strcasecmp(ext, ".bat") == 0 ||
-                       ws_strcasecmp(ext, ".cmd") == 0 || ws_strcasecmp(ext, ".com") == 0);
+        /* 与 chmod/ls/stat 以及外部命令启动检查共用同一套权限位：
+           chmod 644 foo.exe 之后 -x 为假，chmod +x 后恢复为真。 */
+        return exists && ws_file_executable(path);
     }
     if (strcmp(op, "-b") == 0 || strcmp(op, "-c") == 0 || strcmp(op, "-p") == 0 ||
         strcmp(op, "-S") == 0)

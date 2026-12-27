@@ -90,6 +90,35 @@ if ($versionCode -ne 0 -or (@($versionOutput) -join '|') -ne '1.2|1.10') {
 }
 Write-Host '[verify] sort -V numeric comparison' -ForegroundColor Cyan
 
+Write-Host '[verify] chmod x bit gates external execution' -ForegroundColor Cyan
+$probeDir = Join-Path $env:TEMP ('winshell-chmod-verify-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $probeDir -Force | Out-Null
+try {
+    $probe = Join-Path $probeDir 'probe.exe'
+    Copy-Item -LiteralPath $shell -Destination $probe
+    $probeF = $probe.Replace('\', '/')
+    & $shell -c "chmod 644 '$probeF'"
+    if ($LASTEXITCODE -ne 0) { throw "chmod 644 on probe failed (exit=$LASTEXITCODE)" }
+    & $shell -c "test -x '$probeF'" 2>$null
+    if ($LASTEXITCODE -eq 0) { throw 'test -x still true after chmod 644' }
+    $deniedOutput = & $shell -c "'$probeF' --version" 2>&1
+    $deniedCode = $LASTEXITCODE
+    if ($deniedCode -ne 126 -or (($deniedOutput | Out-String) -notmatch 'Permission denied')) {
+        throw "chmod 644 did not block execution (exit=$deniedCode; output=$($deniedOutput -join '|'))"
+    }
+    & $shell -c "chmod +x '$probeF'"
+    if ($LASTEXITCODE -ne 0) { throw "chmod +x on probe failed (exit=$LASTEXITCODE)" }
+    & $shell -c "test -x '$probeF'"
+    if ($LASTEXITCODE -ne 0) { throw 'test -x false after chmod +x' }
+    $allowedOutput = & $shell -c "'$probeF' --version" 2>&1
+    $allowedCode = $LASTEXITCODE
+    if ($allowedCode -ne 0 -or (($allowedOutput | Out-String) -notmatch 'winshell \d+\.\d+\.\d+')) {
+        throw "chmod +x did not restore execution (exit=$allowedCode; output=$($allowedOutput -join '|'))"
+    }
+} finally {
+    Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

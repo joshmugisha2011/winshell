@@ -126,7 +126,11 @@ static const ws_doc g_docs[] = {
  "  -R  递归\n"
  "  u/g/o/a 与 + - = 的符号形式（逗号分句，各自独立解析）",
  "模式写入 NTFS 备用数据流 文件:winshell.mode，因此 chmod 640 之后 stat -c %a 与 ls -l 都能\n"
- "看到 640；只有 owner-write 位另有落地（文件只读属性）。不支持数据流的卷上退化为只读位。",
+ "看到 640；只有 owner-write 位另有落地（文件只读属性）。不支持数据流的卷上退化为只读位。\n"
+ "执行位会真正控制外部程序：去掉全部 x 位（如 chmod 644 foo.exe 或 chmod a-x foo）后，\n"
+ "直接运行、经 PATH 查找或命中 hash 缓存都会报 Permission denied（退出码 126），test -x、\n"
+ "command -v、which 也认为它不可执行；chmod +x 后恢复。未 chmod 过的 .exe/.bat/.cmd/.com\n"
+ "按扩展名默认带执行位，不受影响。",
  "ls(1) stat(1)"},
 
 {"chown", "修改文件所有者与所属组",
@@ -159,6 +163,7 @@ static const ws_doc g_docs[] = {
  "  -t 简洁格式（名称 大小 块数 模式 用户名 组名）\n"
  "  --printf=格式 解释转义且不自动补换行；-c 每文件自动补换行",
  "模式位与 ls -l 同源：优先读 chmod 写入的数据流，没有时按 0666/0777 去掉 umask 推算；\n"
+ "测试与执行查找也复用这组位（chmod 去掉 x 后 test -x 为假，.exe 也无法启动）；\n"
  "%u/%g 是令牌 SID 的末级 RID；%i/%d 是真实的文件索引与卷序列号。",
  "ls(1) file(1) df(1)"},
 
