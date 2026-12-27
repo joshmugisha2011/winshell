@@ -451,6 +451,40 @@ static void edit_insert_wchar(strbuf *line, size_t *cursor, const wchar_t *w, in
     xfree(u);
 }
 
+/* 上下键（以及 Ctrl+P / Ctrl+N）在命令历史中切换：hist_pos < 0 表示正在编辑
+ * 新输入、不在浏览历史；首次向上时把当前未提交输入保存到 draft，向下越过
+ * 最新一条时再还原，避免浏览历史时丢掉已经敲了一半的命令。 */
+static void edit_history_move(shell *sh, strbuf *line, size_t *cursor,
+                              int *hist_pos, strbuf *draft,
+                              const char *prompt, size_t plen, int dir) {
+    size_t n = astrvec_count(sh->history);
+    if (n == 0) return;
+    if (dir < 0) {
+        if (*hist_pos < 0) {
+            line_replace(draft, 0, draft->len, line->data ? line->data : "", line->len);
+            *hist_pos = (int)n - 1;
+        } else if (*hist_pos > 0) {
+            (*hist_pos)--;
+        } else {
+            return; /* 已经在最旧一条，保持当前内容 */
+        }
+        const char *s = astrvec_get(sh->history, (size_t)*hist_pos);
+        line_replace(line, 0, line->len, s, strlen(s));
+    } else {
+        if (*hist_pos < 0) return; /* 本来就没有在浏览历史 */
+        if ((size_t)(*hist_pos + 1) < n) {
+            (*hist_pos)++;
+            const char *s = astrvec_get(sh->history, (size_t)*hist_pos);
+            line_replace(line, 0, line->len, s, strlen(s));
+        } else {
+            *hist_pos = -1;
+            line_replace(line, 0, line->len, draft->data ? draft->data : "", draft->len);
+        }
+    }
+    *cursor = line->len;
+    edit_render(prompt, plen, line, *cursor);
+}
+
 static void edit_complete(shell *sh, strbuf *line, size_t *cursor,
                           const char *prompt, size_t plen, int *last_tab) {
     size_t ts = 0, te = 0;
@@ -526,6 +560,9 @@ static int read_interactive_line(shell *sh, strbuf *line, const char *prompt, si
     size_t cursor = 0;
     int last_tab = 0;
     wchar_t pending_hi = 0;
+    int hist_pos = -1;
+    strbuf hist_draft;
+    sb_init(&hist_draft);
     int result = 0;
     for (;;) {
         INPUT_RECORD rec;
@@ -613,6 +650,16 @@ static int read_interactive_line(shell *sh, strbuf *line, const char *prompt, si
             }
             continue;
         }
+        if (vk == VK_UP || (has_ctrl && (vk == 'P' || ch == 16))) {
+            pending_hi = 0;
+            edit_history_move(sh, line, &cursor, &hist_pos, &hist_draft, prompt, plen, -1);
+            continue;
+        }
+        if (vk == VK_DOWN || (has_ctrl && (vk == 'N' || ch == 14))) {
+            pending_hi = 0;
+            edit_history_move(sh, line, &cursor, &hist_pos, &hist_draft, prompt, plen, 1);
+            continue;
+        }
         if (vk == VK_HOME || (has_ctrl && (vk == 'A' || ch == 1))) {
             pending_hi = 0;
             if (cursor != 0) {
@@ -682,6 +729,7 @@ static int read_interactive_line(shell *sh, strbuf *line, const char *prompt, si
         edit_insert_wchar(line, &cursor, &ch, 1);
         edit_render(prompt, plen, line, cursor);
     }
+    sb_free(&hist_draft);
     SetConsoleMode(hin, old_mode);
     return result;
 }

@@ -59,6 +59,7 @@ winshell-installer.exe --check
 \textbf{按键} & \textbf{作用} \\
 \midrule
 \code{TAB} & 补全当前 token；唯一匹配直接补全并补空格（目录补 \code{/}），多匹配补到最长公共前缀，再按一次列出全部候选 \\
+\code{↑}/\code{↓}、\code{Ctrl+P}/\code{Ctrl+N} & 在命令历史中向前（更旧）/向后（更新）切换；首次向上时保存当前未提交输入，向下越过最新一条后恢复草稿 \\
 \code{←}/\code{→} & 光标左/右移一个 UTF-8 字符 \\
 \code{Home}/\code{End}、\code{Ctrl+A}/\code{Ctrl+E} & 光标移到行首/行尾 \\
 \code{Backspace}/\code{Delete} & 删除光标前/后的一个字符 \\
@@ -69,6 +70,8 @@ winshell-installer.exe --check
 \bottomrule
 \end{tabularx}
 \end{table}
+
+历史切换读取的正是启动时从 \code{\$HISTFILE}（默认 \code{\textasciitilde/.winshell\_history}）载入、以及本次会话执行过的命令列表：向上从最新一条开始回溯，到最旧一条时停住；向下越过最新一条后恢复浏览前敲了一半的草稿。载入历史命令时光标移到行尾，可以直接继续编辑或按回车执行。若历史为空或本来不在浏览历史，向下键不做任何修改。
 
 TAB 补全覆盖四类对象。命令位置（行首、\code{|}/\code{;}/\code{\&}/\code{(} 之后、\code{FOO=bar} 赋值前缀之后，以及 \code{sudo}、\code{su}、\code{command}、\code{env}、\code{nohup}、\code{time}、\code{xargs}、\code{which}、\code{whereis}、\code{type}、\code{man}、\code{help}、\code{exec} 后的首个参数）补关键字、别名、函数、内建、applet 与 \code{PATH} 中的可执行文件，扫描 \code{PATH} 时只保留无扩展名或 \code{.exe}/\code{.com}/\code{.bat}/\code{.cmd} 并去掉扩展名；\code{\$NAME} 与 \code{\$\{NAME\}} 按变量表补全；含 \code{/} 的 token 按文件系统路径补全，支持相对、绝对、MSYS 风格与 \code{\textasciitilde/} 家目录；目录补全自动追加 \code{/}，隐藏项仅当基名以点开头时列出。未加引号的路径会转义空格与 shell 元字符，单/双引号内的路径按当前引号转义并在唯一匹配时补齐右引号。候选统一按不区分大小写的字典序排序并去重；无匹配时响铃。
 
@@ -88,7 +91,7 @@ TAB 补全覆盖四类对象。命令位置（行首、\code{|}/\code{;}/\code{\
 \code{winshell script.sh [参数...]} & 执行脚本；脚本内 \code{\$1} 起为参数，\code{\$0} 为脚本路径 \\
 \code{winshell -x script.sh} & 同上，但每执行一步打印轨迹（变量展开结果、分派到的命令） \\
 \code{winshell -i} & 强制交互语义（展开 \code{alias}、打印提示符） \\
-\code{winshell --version} & 打印 \code{winshell 1.3.2 (Linux-compatible shell for Windows)} \\
+\code{winshell --version} & 打印 \code{winshell 1.3.3 (Linux-compatible shell for Windows)} \\
 \bottomrule
 \end{tabularx}
 \end{table}
