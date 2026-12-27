@@ -23,10 +23,11 @@
 
 int ws_remove_tree(const char *path);
 
-/* 权限被拒时的统一出口：有任意 sudo/su 令牌就整条命令转发给守护进程重试；
- * 没有令牌时 ws_elevate_forward 只打印一次“请使用 sudo”并返回 0，本地保持
- * 失败。这样脚本漏写 sudo 会明确失败，而不是在管理员控制台里“碰巧成功”，
- * 从而保证同一份脚本在不同机器上的行为一致。
+/* 权限被拒时的统一出口：只有处于显式 root 上下文（su 进入的根会话）且持有
+ * 有效令牌时，才把整条命令转发给守护进程重试；普通 shell 即使缓存了 sudo
+ * 令牌也不会静默提权，ws_elevate_forward 只打印一次“请使用 sudo”并返回 0，
+ * 本地保持失败。这样不带 sudo 的脚本会明确失败，而不是因为最近用过一次
+ * sudo 就“碰巧成功”。
  * 转发前会重放原始 argv，因此命令里的相对路径按当前目录解析。
  */
 static int forward_denied(int argc, char **argv, int *status) {
@@ -2114,8 +2115,8 @@ int applet_chmod(int argc, char **argv) {
         if (recursive && isdir) st = chmod_tree(argv[i], bits, verbose);
         int one = apply_mode_bits(argv[i], bits, verbose);
         if (one < 0 || st < 0) {
-            /* a cached sudo session turns "permission denied" into the real
-               thing: the daemon re-runs `chmod ...` as SYSTEM */
+            /* only an explicit root context (su) may forward; a cached sudo
+               token never turns "permission denied" into SYSTEM here */
             int frc = 1;
             if (ws_elevate_forward(argc, argv, &frc)) return frc;
             errf("chmod: changing permissions of '%s': Permission denied\n", argv[i]);

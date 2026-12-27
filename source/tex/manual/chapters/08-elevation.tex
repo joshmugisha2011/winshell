@@ -68,8 +68,8 @@ Windows 没有 \code{setuid} 位，也没有“临时把当前进程变成管理
   \item 客户端连接 \code{\textbackslash\textbackslash.\textbackslash pipe\textbackslash winshell-elevate-v1}。管道由守护进程以 \code{FILE\_FLAG\_FIRST\_PIPE\_INSTANCE} 创建，因此谁先占坑谁就是服务端，恶意进程无法抢先伪装。安装后的守护进程由计划任务以 SYSTEM 身份启动，Task Scheduler 把它放在会话 0，服务所有本地交互会话；只有开发时手动在同会话启动的守护进程才拒绝跨会话客户端。远程客户端拿不到本地 PID，会被直接拒绝。
   \item 客户端反查服务端：管道对端的进程映像必须是 \code{HKLM\textbackslash SOFTWARE\textbackslash WinShell:InstallDir} 下登记的 \file{winshelld.exe}，且令牌用户是 \code{S-1-5-18}（SYSTEM）。这一条防的是“假守护进程骗密码”。
   \item 客户端发 \code{AUTH}：账户名 + 密码。守护进程用 \code{LogonUserW} 多域多登录类型校验，成功则按 TTL 生成令牌，检查该账户是否属于 \code{BUILTIN\textbackslash Administrators} 或命中 \code{sudoers.txt} 白名单（账户名、规范化域账户、账户 SID，或 \code{\%} 组条目按令牌中已启用的组匹配）。
-  \item 通过后回 \code{AUTH\_REPLY} 带令牌；客户端把它缓存在内存里；sudo 300 秒内不再要密码，su 直到撤销。
-  \item \code{sudo 命令} 发 \code{RUN}：令牌 + 命令行。守护进程复核令牌、把命令行交给 \file{winshell.exe -c}，用 \code{CreateProcessAsUser} 以管理员令牌启动，读走输出、回传退出码。
+  \item 通过后回 \code{AUTH\_REPLY} 带令牌；客户端把它缓存在内存里；sudo 300 秒内再执行显式 \code{sudo 命令} 不再询问密码，su 直到撤销。
+  \item \code{sudo 命令} 发 \code{RUN}：令牌 + 命令行。守护进程复核令牌、把命令行交给 \file{winshell.exe -c}，用 \code{CreateProcessAsUser} 以管理员令牌启动，读走输出、回传退出码。缓存令牌只用于显式 \code{sudo}，不会解锁没有写 \code{sudo} 的命令；未进入 \code{su} root 上下文时，高权限 applet 遇到 ACL 拒绝不会静默重试，而是报错并提示使用 \code{sudo}。
   \item 每次请求（成功、失败、被拒）追加一行到 \code{\%ProgramData\%\textbackslash WinShell\textbackslash audit.log}：时间、账户、SID、命令、结果。
 \end{enumerate}
 

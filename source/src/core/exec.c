@@ -920,12 +920,12 @@ static int common_option(const char *name, int argc, char **argv) {
     return -1;
 }
 
-/* Commands whose useful effect usually needs an administrator token.  Inside a
-   With a live sudo/su token these are always executed by the daemon, exactly
-   like a Linux root shell: one implementation, one set of permission checks,
-   and no "worked here, failed there" split.  Without a token they run normally
-   and simply fail with EACCES when the ACL says no; the user then retries with
-   sudo, which is the documented model.
+/* Commands whose useful effect may need an administrator token.  Only an
+   explicit root context (a `su` shell) forwards them unconditionally to the
+   daemon; a cached `sudo` token by itself is never permission to elevate
+   commands typed without `sudo`.  Outside a root context they run locally in
+   the normal user security context and fail with EACCES when the ACL says no;
+   the user then retries with explicit `sudo`, which goes through sudo.c.
 
    `kill` is deliberately NOT in this set.  A background job is a thread of
    *this* shell, and only this shell's job table can resolve `$!`/`%1`;
@@ -945,10 +945,11 @@ static int privileged_command(const char *name, int argc, char **argv) {
             break;
         }
     if (!known) return 0;
-    /* Forward every privileged applet when a token exists, including the
-       interactive variants.  The daemon child gets NUL on stdin, so `rm -i`
-       simply sees EOF and declines, which is safer than running it locally and
-       hitting an ACL denial halfway through a multi-file operation. */
+    /* Forward every privileged applet only inside an explicit root context
+       (su), including the interactive variants.  The daemon child gets NUL
+       on stdin, so `rm -i` simply sees EOF and declines, which is safer than
+       running it locally and hitting an ACL denial halfway through a
+       multi-file operation. */
     return 1;
 }
 

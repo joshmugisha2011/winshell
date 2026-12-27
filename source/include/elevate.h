@@ -129,15 +129,18 @@ int ws_root_context(void);
 void ws_root_context_enter(void);
 void ws_root_context_leave(void);
 
-/* Re-run `argv[0..argc-1]` through the daemon when a sudo/su session is cached,
-   keeping the current directory and printing its output.
-   1 = forwarded and *rc holds its exit status; 0 = not forwarded (no session,
-   daemon unreachable, or the request was refused). */
+/* Re-run `argv[0..argc-1]` through the daemon only inside an explicit root
+   context (`su` with a cached token), keeping the current directory and
+   printing its output.  A cached sudo token does not authorize this path:
+   commands typed without `sudo` keep normal rights and fail on ACL denial.
+   1 = forwarded and *rc holds its exit status; 0 = not forwarded (not in a
+   root context, no session, daemon unreachable, or the request was refused). */
 int ws_elevate_forward(int argc, char **argv, int *rc);
 
-/* 1 when this shell holds a live sudo/su token and may hand privileged commands
-   to the daemon.  A SYSTEM child (the daemon's own winshell -c) has no token in
-   its own process, so it is excluded and cannot forward in a loop. */
+/* 1 only when this shell is in an explicit root context (`su`, or the SYSTEM
+   child spawned by the daemon) AND holds a live session token.  A cached sudo
+   token by itself is not enough: explicit `sudo 命令` goes through sudo.c and
+   never relies on this implicit forwarding gate. */
 int ws_forward_allowed(void);
 
 #endif /* WS_ELEVATE_H */

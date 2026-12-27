@@ -91,7 +91,7 @@ TAB 补全覆盖四类对象。命令位置（行首、\code{|}/\code{;}/\code{\
 \code{winshell script.sh [参数...]} & 执行脚本；脚本内 \code{\$1} 起为参数，\code{\$0} 为脚本路径 \\
 \code{winshell -x script.sh} & 同上，但每执行一步打印轨迹（变量展开结果、分派到的命令） \\
 \code{winshell -i} & 强制交互语义（展开 \code{alias}、打印提示符） \\
-\code{winshell --version} & 打印 \code{winshell 1.3.4 (Linux-compatible shell for Windows)} \\
+\code{winshell --version} & 打印 \code{winshell 1.3.5 (Linux-compatible shell for Windows)} \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -308,18 +308,18 @@ su -k                        # 退出 root 会话
 
 \subsection{不静默提权}
 
-第一次提权必须显式写 \code{sudo}（或先 \code{su}）；没有令牌时，需要管理员权限的命令只在当前用户身份下执行，ACL 拒绝就按 GNU 措辞报错，并提示一次：
+提权只发生在两个明确入口：命令前写 \code{sudo}，或用 \code{su} 进入 root 会话。没有处于 root 上下文时，即使最近执行过一次 \code{sudo}、内存里缓存着 300 秒令牌，没写 \code{sudo} 的命令仍在当前用户身份下执行，ACL 拒绝就按 GNU 措辞报错，并提示一次：
 
 \begin{shellcode}
 提示：该操作需要更高权限，请改用 sudo（或用 su 进入 root 会话）
 mkdir: cannot create directory '/c/Windows/x': Permission denied
 \end{shellcode}
 
-拿到 sudo/su 令牌后，规则改为“与 root shell 一致”：\code{chmod}、\code{chown}、\code{chgrp}、\code{cp}、\code{mv}、\code{rm}、\code{rmdir}、\code{mkdir}、\code{touch}、\code{ln}、\code{link}、\code{unlink}、\code{truncate}、\code{shred}、\code{pkill}、\code{killall}、\code{nice}、\code{renice} 在分派前就直接交给 SYSTEM 守护进程执行，不再先试本地 ACL。这样同一条命令在普通会话与 root 会话里只有一条执行路径，不会出现“这里能跑、那里不能跑”。
+\code{sudo} 缓存令牌的唯一作用是让下一次显式 \code{sudo 命令} 免输密码，不会把后续命令自动交给 SYSTEM 守护进程；文件系统、进程管理等 applet 遇到权限拒绝时也不会拿缓存令牌静默重试。脚本漏写 \code{sudo} 会稳定失败，而不是因为前段时间输过一次密码就“碰巧成功”。
 
-\code{kill} 是唯一的例外：它要解析本 shell 的 \code{\$!} 与 \verb|%1| 作业表，不能无条件外发；applet 先处理本地作业，只有 \code{OpenProcess} 报 \code{ACCESS\_DENIED} 时才把同一条命令转给守护进程。
+只有通过 \code{su} 进入的 root 会话（或显式 \code{su -c 命令}）才按 root shell 规则处理：\code{chmod}、\code{chown}、\code{chgrp}、\code{cp}、\code{mv}、\code{rm}、\code{rmdir}、\code{mkdir}、\code{touch}、\code{ln}、\code{link}、\code{unlink}、\code{truncate}、\code{shred}、\code{pkill}、\code{killall}、\code{nice}、\code{renice} 在分派前交给 SYSTEM 守护进程执行；退出 root 会话后立即恢复普通身份。\code{kill} 仍需先解析本 shell 的 \code{\$!} 与 \verb|%1| 作业表，只有处于 root 上下文且 \code{OpenProcess} 报 \code{ACCESS\_DENIED} 时才把同一条命令转给守护进程。
 
-\code{dd}、\code{tee}、\code{split}、\code{sed -i} 不在自动转发名单里：它们可能在失败前已经写了一半，整条重跑等于重复写入（追加语义会翻倍），需要显式 \code{sudo}。
+\code{dd}、\code{tee}、\code{split}、\code{sed -i} 不在自动转发名单里：它们可能在失败前已经写了一半，整条重跑等于重复写入（追加语义会翻倍），任何会话下都需要显式 \code{sudo}。
 
 \section{退出码}
 

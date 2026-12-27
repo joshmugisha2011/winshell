@@ -14,13 +14,15 @@
  *     故意不算 root，这样 sudo/su 的语义才与 Linux 一致。
  *
  * 转发闸门
- *   只要本进程持有有效的 sudo/su 令牌（见 ws_forward_allowed），
- *   chmod/chown/cp/mv/rm/mkdir/touch 等需要管理员权限的命令就整体交给
- *   守护进程，不再先以普通令牌尝试一次；没有令牌时本地执行并给出明确
- *   失败。kill 例外：它必须先解析本 shell 的作业号，只有在
- *   OpenProcess 被拒绝时才把具体 PID 转发给守护进程。
- *   守护进程拉起的 SYSTEM 子进程没有令牌（令牌从不离开客户端内存），
- *   因此不会再次转发，避免无限递归。
+ *   sudo 令牌只用于显式 `sudo 命令` 的免密复用，绝不意味着后续命令可以
+ *   不带 sudo 自动提权。只有处于 root 上下文（`su` 进入的根会话，或守护
+ *   进程拉起的 SYSTEM 子进程）且持有有效会话令牌时，ws_forward_allowed
+ *   才允许把 chmod/chown/cp/mv/rm/mkdir/touch 等高权限命令整体交给守护
+ *   进程。普通 sudo 缓存会话中这些命令仍在本地执行；遇到 ACL 拒绝就明确
+ *   失败并提示改用 sudo。kill 例外：它必须先解析本 shell 的作业号，只有
+ *   在 OpenProcess 被拒绝且处于 root 上下文时才把具体 PID 转发给守护进程。
+ *   SYSTEM 子进程没有客户端令牌（令牌从不离开客户端内存），因此不会再次
+ *   转发，避免无限递归。
  *
  * 相关文档：《工程手册》第 3 章（协议、认证、威胁模型）。
  * ==========================================================================*/
@@ -400,11 +402,14 @@ int ws_root_context(void) {
 void ws_root_context_enter(void) { g_root_context = 1; }
 void ws_root_context_leave(void) { g_root_context = 0; }
 
-/* True whenever the shell holds a live sudo/su token.  A SYSTEM child spawned
-   by the daemon has no token in its own process (the token never leaves the
-   client's memory), so it cannot forward again and recursion is impossible. */
+/* True only inside an explicit root context (a `su` shell, or the SYSTEM
+   child the daemon spawned) that also holds a cached session token.  A cached
+   `sudo` token alone never unlocks implicit elevation: commands typed without
+   the `sudo` prefix keep normal user rights and fail with permission errors.
+   A SYSTEM child has no token in its own process, so it cannot forward again
+   and recursion is impossible. */
 int ws_forward_allowed(void) {
-    return ws_session_available() != 0;
+    return ws_root_context() && ws_session_available() != 0;
 }
 
 /* One argument, quoted so the target shell cannot expand or split it. The
@@ -414,13 +419,16 @@ int ws_elevate_forward(int argc, char **argv, int *rc) {
     if (argc <= 0 || !argv || !rc || !ws_io) return 0;
     /* 交互式变体也照常转发：守护进程子进程的 stdin 是 NUL，rm/cp/mv/ln -i
      * 读到 EOF 会按“不确认”处理，比在本地做到一半被 ACL 拒绝更可预期。 */
-    if (!ws_session_available()) {
-        /* No silent escalation: the caller prints its own permission error, but
-           the user gets told once per shell why sudo is the missing piece. */
-        static int hinted = 0;
-        if (!hinted) {
-            hinted = 1;
-            errf("提示：该操作需要更高权限，请改用 sudo（或用 su 进入 root 会话）\n");
+    if (!ws_forward_allowed()) {
+        /* No silent escalation.  Even a cached sudo token is not a licence to
+           elevate commands that were typed without `sudo`; the caller prints
+           its own permission error and the user is told once per shell. */
+        if (!process_runs_as_system(GetCurrentProcess())) {
+            static int hinted = 0;
+            if (!hinted) {
+                hinted = 1;
+                errf("提示：该操作需要更高权限，请改用 sudo（或用 su 进入 root 会话）\n");
+            }
         }
         return 0;
     }

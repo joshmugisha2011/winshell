@@ -608,8 +608,9 @@ static int kill_common(const char *prog, int argc, char **argv, int exact, int l
         }
         int st = procmatch_run(&m);
         if (m.failed) {
-            /* some matches belonged to another account or a service: with a
-               cached sudo session the whole command can run as SYSTEM */
+            /* some matches belonged to another account or a service: only an
+               explicit root context (su) may forward the whole command to run
+               as SYSTEM; a cached sudo token alone does not elevate it */
             int frc = 1;
             if (ws_elevate_forward(argc, argv, &frc)) return frc;
             errf("%s: %s: operation not permitted\n", prog, argv[i]);

@@ -321,8 +321,9 @@ int applet_kill(int argc, char **argv) {
         if (!h) {
             DWORD err = GetLastError();
             if (err == ERROR_ACCESS_DENIED) {
-                /* another user's or a service's process: a cached sudo session
-                   lets the daemon terminate it with SYSTEM rights */
+                /* another user's or a service's process: only an explicit root
+                   context (su) may forward the daemon terminate with SYSTEM
+                   rights; a cached sudo token alone does not elevate it */
                 int frc = 1;
                 if (ws_elevate_forward(argc, argv, &frc)) return frc;
                 errf("kill: (%ld) - Operation not permitted\n", pid);
