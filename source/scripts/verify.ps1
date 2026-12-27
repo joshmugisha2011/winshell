@@ -119,6 +119,64 @@ try {
     Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host '[verify] chmod read/write/dir bits gate file operations (1.3.7)' -ForegroundColor Cyan
+$permDir = Join-Path $env:TEMP ('winshell-perm-verify-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $permDir -Force | Out-Null
+Push-Location $permDir
+try {
+    function Invoke-WSQuiet([string]$Command) {
+        & $shell -c $Command 2>$null | Out-Null
+        return $LASTEXITCODE
+    }
+    function Assert-WSCode([string]$Command, [int]$Expected, [string]$Message) {
+        $code = Invoke-WSQuiet $Command
+        if ($code -ne $Expected) { throw "$Message (exit=$code, expected=$Expected)" }
+    }
+    & $shell -c 'printf hi > a.txt' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'failed to create permission probe file' }
+    & $shell -c 'chmod 000 a.txt' | Out-Null
+    $mode000 = (& $shell -c 'stat -c %a a.txt' | Out-String).Trim()
+    if ($mode000 -notmatch '^(0|000)$') { throw "chmod 000 was stored as '$mode000'" }
+    Assert-WSCode 'test -r a.txt' 1 'test -r true for chmod 000 file'
+    Assert-WSCode 'cat a.txt' 1 'cat succeeded on chmod 000 file'
+    Assert-WSCode 'echo x > a.txt' 1 'redirection wrote to chmod 000 file'
+    & $shell -c 'chmod 444 a.txt' | Out-Null
+    Assert-WSCode 'test -w a.txt' 1 'test -w true for chmod 444 file'
+    Assert-WSCode 'truncate -s 0 a.txt' 1 'truncate wrote to chmod 444 file'
+    Assert-WSCode 'shred -n 1 a.txt' 1 'shred wrote to chmod 444 file'
+    Assert-WSCode 'shred -f -n 0 -z -u a.txt' 0 'shred -f did not override read-only mode'
+    if (Test-Path -LiteralPath 'a.txt') { throw 'shred -u did not remove the file' }
+    & $shell -c 'mkdir -m 555 dd' | Out-Null
+    Assert-WSCode 'touch dd/new.txt' 1 'touch created file inside chmod 555 directory'
+    Assert-WSCode 'mkdir dd/sub' 1 'mkdir created subdirectory inside chmod 555 directory'
+    & $shell -c 'printf hi > f.txt' | Out-Null
+    Assert-WSCode 'cp f.txt dd/f.txt' 1 'cp created file inside chmod 555 directory'
+    Assert-WSCode 'mv f.txt dd/f.txt' 1 'mv moved file into chmod 555 directory'
+    & $shell -c 'chmod 444 dd; chmod u+x dd' | Out-Null
+    $dmode = (& $shell -c 'stat -c %a dd' | Out-String).Trim()
+    if ($dmode -ne '544') { throw "chmod u+x on 444 directory produced '$dmode' (expected 544)" }
+    & $shell -c 'mkdir -m u=rwx,g=rx,o= md' | Out-Null
+    $smode = (& $shell -c 'stat -c %a md' | Out-String).Trim()
+    if ($smode -ne '750') { throw "mkdir -m symbolic produced '$smode' (expected 750)" }
+    & $shell -c 'umask 022; printf abc > src.txt; chmod 777 src.txt; cp src.txt dst.txt' | Out-Null
+    $cmode = (& $shell -c 'stat -c %a dst.txt' | Out-String).Trim()
+    if ($cmode -ne '755') { throw "cp did not apply umask to new file mode: '$cmode' (expected 755)" }
+    & $shell -c 'printf new > dst.txt' | Out-Null
+    & $shell -c 'printf n | cp -i src.txt dst.txt' | Out-Null
+    if ((& $shell -c 'cat dst.txt' | Out-String) -notmatch 'new') { throw 'cp -i overwrote after n answer' }
+    & $shell -c 'printf n | mv -i src.txt dst.txt' | Out-Null
+    if (-not (Test-Path -LiteralPath 'src.txt')) { throw 'mv -i moved file after n answer' }
+    Assert-WSCode 'chmod 888 src.txt' 1 'chmod accepted invalid octal mode'
+    Assert-WSCode 'chmod u+z src.txt' 1 'chmod accepted invalid symbolic mode'
+    $tmpName = ((& $shell -c 'mktemp tm.XXXXXX' | Out-String).Trim())
+    if (-not $tmpName) { throw 'mktemp produced no name' }
+    $tmpMode = (& $shell -c "stat -c %a '$tmpName'" | Out-String).Trim()
+    if ($tmpMode -ne '600') { throw "mktemp file mode is '$tmpMode' (expected 600)" }
+} finally {
+    Pop-Location
+    Remove-Item -LiteralPath $permDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

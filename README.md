@@ -32,7 +32,7 @@ WinShell 走第三条路：**原生 Win32 进程，自己实现 shell 的解析�
 
 ## 30 秒上手
 
-1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.6-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
+1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.7-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
 2. 打开一个新终端，输入 `winshell`；也可以在 `Win+R` 里输入 `WinShell`，或在 Windows Terminal 的配置文件列表里选择 WinShell；
 3. 试试这些：
 
@@ -154,7 +154,7 @@ cd source
 # 主程序与守护进程 -> build\winshell.exe, build\winshelld.exe
 pwsh -NoProfile -File .\build.ps1
 
-# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.6-setup.exe
+# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.7-setup.exe
 pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 
 # 或直接调 cargo（源码路径须为纯 ASCII；中文路径下请用上面的 build-menu.ps1，
@@ -162,7 +162,7 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 cd installer
 cargo build --release --locked
 
-# 说明书 -> build\winshell-manual-1.3.6.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
+# 说明书 -> build\winshell-manual-1.3.7.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
 # 手动编译时至少要跑两遍；若日志仍提示 Rerun，再补一遍
 cd ..\tex\manual
 xelatex -interaction=nonstopmode winshell-manual.tex
@@ -202,7 +202,7 @@ build/          最新安装包与 PDF
 - `coproc` 协进程未实现；`awk` 的真正的嵌套数组 `a[i][j]`（经典 `a[i,j]`/`SUBSEP` 多维下标已可用）与 `|`/`&` 协进程也未实现；`awk` 的可空正则 `RS`（如 `a*`）会忽略零长匹配，只按非空匹配切分；
 - `declare`/`typeset`/`local` 支持 `-p/-g/-n/-r/-x/-i/-l/-u/-t/-a/-A/-f/-F` 与 `+n/+x/+i/+l/+u/+t` 清除/解除属性以及 `+a/+A` 的 bash 数组属性清除规则，`export -n` 已实现；`declare -a/-A arr=(...)`、空数组 `a=()` 基元数据、关联数组与局部数组帧恢复已实现；暂不支持 `export -f` 函数导出以及 `declare -fx` 这类组合，显式负下标字面量错误的退出状态与 `declare +nt` 在目标不存在时的 trace 细节尚未完全对齐，`declare -p` 数组按分组打印（关联数组键枚举按字典序而非 bash 内部哈希顺序），详见 `man declare` 与说明书第 5、6 章；
 - 进程替换路径是命名管道设备路径（`\\.\pipe\winshell-ps-...`）；像 `cmd /c type` 这种先探测文件属性再打开的外部消费者可能消耗单实例管道而报 `All pipe instances are busy.`，shell 自身重定向与 applet 正常；
-- Windows 没有 POSIX 权限位与 ACL 之外的 `chmod` 语义，模式位只落地只读位；
+- Windows 没有原生 POSIX 权限位：WinShell 把完整模式写进 NTFS 备用数据流 `文件:winshell.mode`，`chmod` 的读/写/执行位与目录 `w+x` 会约束文件打开、外部程序启动及 cp/mv/rm/mkdir/rmdir/touch/ln/truncate/shred 等文件操作；不支持 ADS 的 FAT/部分网络盘上退化为只读属性与扩展名推断，模式位无法持久化，显式 root 上下文（`su`/守护进程）绕过读写位检查；
 - `fmt` 的断行是代价最优算法，极端宽度下与 GNU 的贪心结果不同；
 - 图形安装器的界面路径、真实控制台的方向键与窗口缩放只能人工验证；
 - `about`、`fortune`、`cowsay` 与 `guess`、`rps`、`tictactoe`、`minesweeper` 是 WinShell 自带的元信息、娱乐命令与小游戏，不属于 GNU coreutils：`about` 不联网，`fortune` 只读内置的 36 条短句（不读外部数据库），`cowsay` 只支持经典小牛气泡（`-n`、`-W 列宽`），不支持经典 `cowsay` 的 `-f` 等角色表情选项与 `COWPATH` 牛文件；四个小游戏只用进程内状态，支持 `-s 种子` 复现，不联网、不读写文件。

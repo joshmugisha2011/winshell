@@ -162,7 +162,7 @@ static inline int ws_wputenv(const wchar_t *name, const wchar_t *value) {
 }
 
 #ifndef WS_VERSION
-#define WS_VERSION "1.3.6"
+#define WS_VERSION "1.3.7"
 #endif
 
 /* ------------------------------------------------------------------ memory */
@@ -361,10 +361,15 @@ unsigned long long ws_file_size(const char *path);
 int ws_entry_info(const char *path, direntry *e);
 /* POSIX-style permission bits: NTFS ADS :winshell.mode when present, otherwise
    inferred from attributes, umask and the executable extension.  `e` may be
-   NULL; the executable bit gates CreateProcess in find_executable/spawn. */
+   NULL; mode bits gate CreateProcess, file opens (read/write) and directory
+   modifications so chmod is not just a display value. */
 unsigned ws_mode_bits(const char *path, const direntry *e);
 int ws_mode_store_write(const char *path, unsigned bits);
+int ws_mode_apply(const char *path, unsigned bits); /* readonly attr + ADS; 0 ok, -1 errno set */
 int ws_file_executable(const char *path); /* exists and has any x bit (directories included) */
+int ws_file_readable(const char *path);   /* exists and has owner read bit (0400) */
+int ws_file_writable(const char *path);   /* exists and has owner write bit (0200) */
+int ws_dir_writable(const char *path);    /* parent directory of path has owner w+x */
 int ws_glob(const char *pattern, strvec *out);     /* pathname expansion */
 
 /* ---------------------------------------------------- identity and umask */

@@ -22,6 +22,9 @@
 #include <winioctl.h> /* FSCTL_GET_REPARSE_POINT：readlink 要读链接自己存的目标 */
 
 int ws_remove_tree(const char *path);
+static void clear_readonly(const wchar_t *w);
+static int symbolic_mode(int cur, const char *spec, int isdir);
+static int fs_confirm(const char *prompt, const char *path);
 
 /* 权限被拒时的统一出口：只有处于显式 root 上下文（su 进入的根会话）且持有
  * 有效令牌时，才把整条命令转发给守护进程重试；普通 shell 即使缓存了 sudo
@@ -707,7 +710,35 @@ static int copy_symlink_file(const char *src, const char *dst, int verbose) {
         errf("cp: invalid path\n");
         return -1;
     }
-    if (GetFileAttributesW(wd) != INVALID_FILE_ATTRIBUTES) DeleteFileW(wd);
+    DWORD dattr = GetFileAttributesW(wd);
+    if (dattr != INVALID_FILE_ATTRIBUTES) {
+        if (dattr & FILE_ATTRIBUTE_DIRECTORY) {
+            xfree(target);
+            xfree(wt);
+            xfree(wd);
+            errf("cp: cannot overwrite directory '%s' with non-directory\n", dst);
+            return -1;
+        }
+        if (!ws_file_writable(dst)) {
+            xfree(target);
+            xfree(wt);
+            xfree(wd);
+            errf("cp: cannot create symbolic link '%s': Permission denied\n", dst);
+            return -1;
+        }
+    } else if (!ws_dir_writable(dst)) {
+        xfree(target);
+        xfree(wt);
+        xfree(wd);
+        errf("cp: cannot create symbolic link '%s': Permission denied\n", dst);
+        return -1;
+    }
+    if (dattr != INVALID_FILE_ATTRIBUTES) {
+        if (!DeleteFileW(wd)) {
+            clear_readonly(wd);
+            DeleteFileW(wd);
+        }
+    }
     BOOL ok = CreateSymbolicLinkW(wd, wt, 0x2 /* ALLOW_UNPRIVILEGED_CREATE */);
     if (!ok) {
         DWORD attr = GetFileAttributesW(wd);
@@ -736,7 +767,53 @@ static int copy_file(const char *src, const char *dst, int force, int preserve, 
         errf("cp: invalid path\n");
         return -1;
     }
-    int fresh = GetFileAttributesW(wd) == INVALID_FILE_ATTRIBUTES;
+    DWORD sattr = GetFileAttributesW(ws);
+    if (sattr == INVALID_FILE_ATTRIBUTES) {
+        errf("cp: cannot stat '%s': No such file or directory\n", src);
+        xfree(ws);
+        xfree(wd);
+        return -1;
+    }
+    if (!(sattr & FILE_ATTRIBUTE_DIRECTORY) && !ws_file_readable(src)) {
+        errf("cp: cannot open '%s' for reading: Permission denied\n", src);
+        xfree(ws);
+        xfree(wd);
+        return -1;
+    }
+    DWORD dattr = GetFileAttributesW(wd);
+    int fresh = dattr == INVALID_FILE_ATTRIBUTES;
+    unsigned dst_old_mode = fresh ? 0 : ws_mode_bits(dst, NULL);
+    if (!fresh && (dattr & FILE_ATTRIBUTE_DIRECTORY)) {
+        errf("cp: cannot overwrite directory '%s' with non-directory\n", dst);
+        xfree(ws);
+        xfree(wd);
+        return -1;
+    }
+    if (!fresh && !ws_file_writable(dst)) {
+        /* -f 只在父目录可写时才可以先删掉不可写目标再新建，和 GNU cp 一样。
+           目标可能带 Windows READONLY 属性，DeleteFileW 前要先摘掉。 */
+        int deleted = 0;
+        if (force && ws_dir_writable(dst)) {
+            deleted = DeleteFileW(wd) != 0;
+            if (!deleted) {
+                clear_readonly(wd);
+                deleted = DeleteFileW(wd) != 0;
+            }
+        }
+        if (!deleted) {
+            errf("cp: cannot create regular file '%s': Permission denied\n", dst);
+            xfree(ws);
+            xfree(wd);
+            return -1;
+        }
+        fresh = 1;
+    }
+    if (fresh && !ws_dir_writable(dst)) {
+        errf("cp: cannot create regular file '%s': Permission denied\n", dst);
+        xfree(ws);
+        xfree(wd);
+        return -1;
+    }
     if (update && !fresh) {
         /* -u：目标不比源旧就不动它 */
         HANDLE hs = CreateFileW(ws, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -773,7 +850,16 @@ static int copy_file(const char *src, const char *dst, int force, int preserve, 
                                                                   : "No such file or directory");
         return -1;
     }
-    if (!preserve && fresh) ws_umask_apply(dst);
+    /* -p 复制源模式；新建且非 -p 用源模式去掉 umask（保留 x 位），覆盖已有
+       文件且非 -p 保留目标原模式。不能依赖 CopyFileW 原样搬 ADS：那样
+       `cp a.exe b` 会绕过 umask，而 `cp -p a.exe b` 又可能因目标无扩展名
+       丢掉执行位。 */
+    unsigned src_mode = ws_mode_bits(src, NULL);
+    unsigned final_mode;
+    if (preserve) final_mode = src_mode;
+    else if (fresh) final_mode = src_mode & (0777u & ~ws_umask_get());
+    else final_mode = dst_old_mode;
+    ws_mode_apply(dst, final_mode);
     if (preserve) {
         HANDLE hs = CreateFileW(ws, GENERIC_READ,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -816,12 +902,23 @@ static int copy_tree(const char *src, const char *dst, int force, int preserve, 
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
         return copy_file(src, dst, force, preserve, verbose, update);
     if (!ws_is_dir(src)) return copy_file(src, dst, force, preserve, verbose, update);
+    if (!ws_file_readable(src) || !ws_file_executable(src)) {
+        errf("cp: cannot open directory '%s': Permission denied\n", src);
+        return -1;
+    }
+    unsigned dir_mode = ws_mode_bits(src, NULL);
     wchar_t *wd = path_to_win(dst);
     if (!wd) {
         errf("cp: invalid path '%s'\n", dst);
         return -1;
     }
-    if (!CreateDirectoryW(wd, NULL)) {
+    if (!ws_is_dir(dst) && !ws_dir_writable(dst)) {
+        xfree(wd);
+        errf("cp: cannot create directory '%s': Permission denied\n", dst);
+        return -1;
+    }
+    BOOL created = CreateDirectoryW(wd, NULL);
+    if (!created) {
         DWORD err = GetLastError();
         if (err != ERROR_ALREADY_EXISTS) {
             xfree(wd);
@@ -849,6 +946,13 @@ static int copy_tree(const char *src, const char *dst, int force, int preserve, 
         xfree(e.name);
     }
     dir_close(&it);
+    /* 新目录的最终模式在子项复制完成后再落地：源目录只读（0555）时，
+       复制过程仍需要在目标目录里创建子项，太早设成 0555 会被自己的
+       权限检查拦住。 */
+    if (created) {
+        unsigned m = preserve ? dir_mode : (dir_mode & (0777u & ~ws_umask_get()));
+        ws_mode_apply(dst, m);
+    }
     return rc ? -1 : 0;
 }
 
@@ -857,7 +961,7 @@ static int copy_tree(const char *src, const char *dst, int force, int preserve, 
  * 要点：不保留 ACL；目录需 -r。
  */
 int applet_cp(int argc, char **argv) {
-    int recursive = 0, force = 0, preserve = 0, verbose = 0, no_clobber = 0, update = 0;
+    int recursive = 0, force = 0, preserve = 0, verbose = 0, no_clobber = 0, update = 0, interactive = 0;
     int deref = 1, no_target_dir = 0;
     const char *target_dir = NULL;
     int i = 1;
@@ -905,7 +1009,7 @@ int applet_cp(int argc, char **argv) {
             case 'L': deref = 1; break;
             case 'd': deref = 0; preserve = 1; break;
             case 'T': no_target_dir = 1; break;
-            case 'i': break;
+            case 'i': interactive = 1; break;
             default:
                 errf("cp: invalid option -- '%c'\n", *p);
                 return 1;
@@ -970,16 +1074,19 @@ int applet_cp(int argc, char **argv) {
             status = 1;
             continue;
         }
-        if (no_clobber) {
+        if (no_clobber || interactive) {
             char *base = dst_is_dir ? path_basename(src) : NULL;
             char *target = dst_is_dir ? path_join(dst, base) : xstrdup(dst);
             xfree(base);
             int exists = ws_file_exists(target);
+            int skip = exists && no_clobber;
+            if (exists && !skip && !force && interactive)
+                skip = !fs_confirm("cp: overwrite", target);
             xfree(target);
-            if (exists) continue;
+            if (skip) continue;
         }
         int rc;
-        if (dst_is_dir) rc = copy_into_dir(src, dst, !no_clobber, preserve, verbose, update);
+        if (dst_is_dir) rc = copy_into_dir(src, dst, force, preserve, verbose, update);
         else if (ws_is_dir(src)) rc = copy_tree(src, dst, force, preserve, verbose, update);
         else rc = copy_file(src, dst, force, preserve, verbose, update);
         if (rc < 0) status = 1;
@@ -993,7 +1100,7 @@ int applet_cp(int argc, char **argv) {
  */
 
 int applet_mv(int argc, char **argv) {
-    int force = 0, verbose = 0, no_clobber = 0;
+    int force = 0, verbose = 0, no_clobber = 0, interactive = 0;
     const char *target_dir = NULL;
     int i = 1;
     for (; i < argc; i++) {
@@ -1028,7 +1135,7 @@ int applet_mv(int argc, char **argv) {
             case 'f': force = 1; break;
             case 'v': verbose = 1; break;
             case 'n': no_clobber = 1; break;
-            case 'i': break;
+            case 'i': interactive = 1; break;
             default:
                 errf("mv: invalid option -- '%c'\n", *p);
                 return 1;
@@ -1065,17 +1172,37 @@ int applet_mv(int argc, char **argv) {
         char *base = dst_is_dir ? path_basename(src) : NULL;
         char *target = dst_is_dir ? path_join(dst, base) : xstrdup(dst);
         xfree(base);
-        if (no_clobber && ws_file_exists(target)) {
+        if (!ws_file_exists(src)) {
+            errf("mv: cannot stat '%s': No such file or directory\n", src);
+            status = 1;
+            xfree(target);
+            continue;
+        }
+        int exists = ws_file_exists(target);
+        int replace = exists;
+        if (no_clobber || interactive) {
+            if (exists && no_clobber) {
+                xfree(target);
+                continue;
+            }
+            if (exists && interactive && !force && !fs_confirm("mv: overwrite", target)) {
+                xfree(target);
+                continue;
+            }
+        }
+        if (!ws_dir_writable(src) || !ws_dir_writable(target)) {
+            errf("mv: cannot move '%s' to '%s': Permission denied\n", src, target);
+            status = 1;
             xfree(target);
             continue;
         }
         wchar_t *ws = path_to_win(src);
         wchar_t *wt = path_to_win(target);
-        DWORD flags = force ? MOVEFILE_REPLACE_EXISTING : 0;
+        DWORD flags = (force || replace) ? MOVEFILE_REPLACE_EXISTING : 0;
         BOOL ok = MoveFileExW(ws, wt, flags);
         if (!ok) {
             DWORD err = GetLastError();
-            if (err == ERROR_ALREADY_EXISTS && !force) {
+            if (err == ERROR_ALREADY_EXISTS && !replace) {
                 errf("mv: cannot move '%s' to '%s': File exists\n", src, target);
                 status = 1;
             } else if (err == ERROR_ACCESS_DENIED && forward_denied(argc, argv, &status)) {
@@ -1087,12 +1214,20 @@ int applet_mv(int argc, char **argv) {
                 int rc = ws_is_dir(src) ? copy_tree(src, target, 1, 1, 0, 0)
                                         : copy_file(src, target, 1, 1, 0, 0);
                 if (rc == 0) {
+                    int delrc;
                     if (ws_is_dir(src)) {
-                        ws_remove_tree(src);
+                        delrc = ws_remove_tree(src);
+                    } else if (DeleteFileW(ws)) {
+                        delrc = 0;
                     } else {
-                        DeleteFileW(ws);
+                        clear_readonly(ws);
+                        delrc = DeleteFileW(ws) ? 0 : -1;
                     }
-                    ok = TRUE;
+                    if (delrc == 0) ok = TRUE;
+                    else {
+                        errf("mv: cannot remove source '%s': Permission denied\n", src);
+                        status = 1;
+                    }
                 } else {
                     status = 1;
                 }
@@ -1134,10 +1269,22 @@ int ws_remove_tree(const char *path) {
     diriter it;
     if (dir_open(&it, path) < 0) return -1;
     direntry e;
+    int checked_w = 0;
     while (dir_next(&it, &e) > 0) {
         if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0) {
             xfree(e.name);
             continue;
+        }
+        if (!checked_w) {
+            /* 要删目录里的条目，目录本身必须有 w+x；空目录本身不需要这项
+               （删除空目录只取决于父目录是否可写）。 */
+            checked_w = 1;
+            if (!ws_file_writable(path) || !ws_file_executable(path)) {
+                xfree(e.name);
+                dir_close(&it);
+                errno = EACCES;
+                return -1;
+            }
         }
         char *sub = path_join(path, e.name);
         if (e.is_dir && !e.is_link) ws_remove_tree(sub);
@@ -1171,14 +1318,14 @@ int ws_remove_tree(const char *path) {
     return ok ? 0 : -1;
 }
 
-/* -i：一次问一个文件，从 stdin 读一行（不预先吞掉后面的输入） */
-static int rm_confirm(const char *kind, const char *path) {
-    /* per-thread buffer: `rm -i` in two pipeline stages must not share a
-       read-ahead cursor, and the applet may run on any stage thread */
+/* rm -i / cp -i / mv -i 共用：打印 prompt 与路径，从 stdin 读一个回答。 */
+static int fs_confirm(const char *prompt, const char *path) {
+    /* per-thread buffer: interactive applets in two pipeline stages must not
+       share a read-ahead cursor, and the applet may run on any stage thread */
     static WS_THREAD_LOCAL char buf[512];
     static WS_THREAD_LOCAL size_t len, pos;
     static WS_THREAD_LOCAL int eof;
-    errf("rm: remove %s '%s'? ", kind, path);
+    errf("%s '%s'? ", prompt, path);
     if (pos >= len && !eof) {
         size_t got = 0;
         if (fs_read_chunk(ws_io->in, buf, sizeof buf, &got) != 0 || got == 0) eof = 1;
@@ -1246,10 +1393,16 @@ int applet_rm(int argc, char **argv) {
                 continue;
             }
         }
+        if (!ws_dir_writable(path)) {
+            errf("rm: cannot remove '%s': Permission denied\n", path);
+            status = 1;
+            xfree(w);
+            continue;
+        }
         if (interactive && !force) {
-            const char *kind = (attr & FILE_ATTRIBUTE_DIRECTORY) ? "directory"
-                                                                : "regular file";
-            if (!rm_confirm(kind, path)) {
+            const char *kind = (attr & FILE_ATTRIBUTE_DIRECTORY) ? "rm: remove directory"
+                                                                 : "rm: remove regular file";
+            if (!fs_confirm(kind, path)) {
                 xfree(w);
                 continue;
             }
@@ -1355,7 +1508,8 @@ static const char *mkdir_err_text(const char *path, DWORD err) {
  */
 int applet_mkdir(int argc, char **argv) {
     int parents = 0, verbose = 0;
-    int dir_mode = -1;
+    int numeric_mode = -1;
+    const char *mode_spec = NULL;
     int i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] != '-' || !argv[i][1]) break;
@@ -1369,7 +1523,19 @@ int applet_mkdir(int argc, char **argv) {
                 errf("mkdir: option requires an argument -- 'm'\n");
                 return 1;
             }
-            dir_mode = v[0] >= '0' && v[0] <= '7' ? (int)strtol(v, NULL, 8) : -1;
+            int octal = v[0] != 0;
+            for (const char *q = v; *q; q++)
+                if (*q < '0' || *q > '7') { octal = 0; break; }
+            if (octal) {
+                char *end = NULL;
+                unsigned long val = strtoul(v, &end, 8);
+                if (end && !*end && val <= 07777UL) numeric_mode = (int)val;
+                else octal = 0;
+            }
+            if (!octal) {
+                mode_spec = v;
+                numeric_mode = -1;
+            }
             continue;
         }
         for (const char *p = argv[i] + 1; *p; p++) {
@@ -1386,8 +1552,20 @@ int applet_mkdir(int argc, char **argv) {
         errf("mkdir: missing operand\n");
         return 1;
     }
+    int default_mode = (int)(0777u & ~ws_umask_get());
+    int want_mode = numeric_mode;
+    if (want_mode < 0) {
+        if (mode_spec) {
+            want_mode = symbolic_mode(default_mode, mode_spec, 1);
+            if (want_mode < 0) {
+                errf("mkdir: invalid mode '%s'\n", mode_spec);
+                return 1;
+            }
+        } else {
+            want_mode = default_mode;
+        }
+    }
     int status = 0;
-    int want_mode = dir_mode >= 0 ? dir_mode : (int)(0777u & ~ws_umask_get());
     for (; i < argc; i++) {
         if (parents) {
             char *norm = path_norm(argv[i]);
@@ -1400,28 +1578,47 @@ int applet_mkdir(int argc, char **argv) {
                 if (part.len && part.data[part.len - 1] != '/') sb_addc(&part, '/');
                 sb_adds(&part, tok);
                 if (!ws_file_exists(sb_cstr(&part))) {
+                    int is_final = strcmp(sb_cstr(&part), norm) == 0;
+                    if (!ws_dir_writable(sb_cstr(&part))) {
+                        errf("mkdir: cannot create directory '%s': Permission denied\n",
+                             sb_cstr(&part));
+                        status = 1;
+                        break;
+                    }
                     wchar_t *w = path_to_win(sb_cstr(&part));
+                    int made = 0;
                     if (!CreateDirectoryW(w, NULL)) {
                         DWORD err = GetLastError();
-                        if (err != ERROR_ALREADY_EXISTS) {
+                        if (err != ERROR_ALREADY_EXISTS || !ws_is_dir(sb_cstr(&part))) {
                             const char *msg = mkdir_err_text(sb_cstr(&part), err);
-                            errf("mkdir: cannot create directory '%s': %s\n", sb_cstr(&part), msg);
+                            errf("mkdir: cannot create directory '%s': %s\n",
+                                 sb_cstr(&part), msg);
                             status = 1;
                             xfree(w);
                             break; /* 这一级建不出来，后面几级也没意义 */
                         }
-                    } else if (verbose) {
-                        outf("mkdir: created directory '%s'\n", sb_cstr(&part));
+                    } else {
+                        made = 1;
+                        if (verbose) outf("mkdir: created directory '%s'\n", sb_cstr(&part));
                     }
-                    if (ws_is_dir(sb_cstr(&part))) ws_mode_store_write(sb_cstr(&part), (unsigned)want_mode);
                     xfree(w);
+                    if (made) {
+                        unsigned m = is_final ? (unsigned)want_mode : (unsigned)default_mode;
+                        ws_mode_apply(sb_cstr(&part), m);
+                    }
                 }
             }
             xfree(copy);
             sb_free(&part);
             xfree(norm);
         } else {
+            if (!ws_dir_writable(argv[i])) {
+                errf("mkdir: cannot create directory '%s': Permission denied\n", argv[i]);
+                status = 1;
+                continue;
+            }
             wchar_t *w = path_to_win(argv[i]);
+            int made = 0;
             if (!CreateDirectoryW(w, NULL)) {
                 DWORD err = GetLastError();
                 int frc = 1;
@@ -1433,11 +1630,12 @@ int applet_mkdir(int argc, char **argv) {
                 const char *msg = mkdir_err_text(argv[i], err);
                 errf("mkdir: cannot create directory '%s': %s\n", argv[i], msg);
                 status = 1;
-            } else if (verbose) {
-                outf("mkdir: created directory '%s'\n", argv[i]);
+            } else {
+                made = 1;
+                if (verbose) outf("mkdir: created directory '%s'\n", argv[i]);
             }
-            if (ws_is_dir(argv[i])) ws_mode_store_write(argv[i], (unsigned)want_mode);
             xfree(w);
+            if (made) ws_mode_apply(argv[i], (unsigned)want_mode);
         }
     }
     return status;
@@ -1479,21 +1677,27 @@ int applet_rmdir(int argc, char **argv) {
     for (; i < argc; i++) {
         char *cur = path_norm(argv[i]);
         for (;;) {
+            if (!ws_dir_writable(cur)) {
+                errf("rmdir: failed to remove '%s': Permission denied\n", cur);
+                status = 1;
+                break;
+            }
             wchar_t *w = path_to_win(cur);
             if (!RemoveDirectoryW(w)) {
                 DWORD err = GetLastError();
-                if (err == ERROR_ACCESS_DENIED && !ignore_nonempty &&
-                    forward_denied(argc, argv, &status)) {
+                if (err == ERROR_ACCESS_DENIED && forward_denied(argc, argv, &status)) {
                     xfree(w);
                     xfree(cur);
                     return status;
                 }
-                if (!ignore_nonempty) {
-                    errf("rmdir: failed to remove '%s': %s\n", cur,
-                         err == ERROR_DIR_NOT_EMPTY ? "Directory not empty"
-                                                    : (err == ERROR_FILE_NOT_FOUND
-                                                           ? "No such file or directory"
-                                                           : "Permission denied"));
+                if (err != ERROR_DIR_NOT_EMPTY || !ignore_nonempty) {
+                    const char *msg;
+                    if (err == ERROR_DIR_NOT_EMPTY) msg = "Directory not empty";
+                    else if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+                        msg = "No such file or directory";
+                    else if (err == ERROR_ACCESS_DENIED) msg = "Permission denied";
+                    else msg = ws_strerror();
+                    errf("rmdir: failed to remove '%s': %s\n", cur, msg);
                     status = 1;
                 }
                 xfree(w);
@@ -1715,9 +1919,18 @@ int applet_touch(int argc, char **argv) {
         wchar_t *w = path_to_win(argv[i]);
         DWORD pattr = GetFileAttributesW(w);
         int fresh = pattr == INVALID_FILE_ATTRIBUTES;
+        if (fresh && !no_create && !ws_dir_writable(argv[i])) {
+            errf("touch: cannot touch '%s': Permission denied\n", argv[i]);
+            status = 1;
+            xfree(w);
+            continue;
+        }
+        /* 已有文件只需要写属性权限（属主可以更新 0444 文件的时间，与 Linux 的
+           utimensat(owner) 语义一致）；新建文件才需要父目录可写。 */
+        DWORD access = FILE_WRITE_ATTRIBUTES | (fresh ? GENERIC_WRITE : 0);
         /* BACKUP_SEMANTICS lets an existing directory be opened, which is what
            GNU touch does when it stamps the times of a directory */
-        HANDLE h = CreateFileW(w, FILE_WRITE_ATTRIBUTES | GENERIC_WRITE,
+        HANDLE h = CreateFileW(w, access,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                                no_create ? OPEN_EXISTING : OPEN_ALWAYS,
                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -1737,7 +1950,7 @@ int applet_touch(int argc, char **argv) {
             xfree(w);
             continue;
         }
-        if (fresh) ws_umask_apply(argv[i]);
+        if (fresh) ws_mode_apply(argv[i], 0666u & ~ws_umask_get());
         FILETIME ft;
         if (have_stamp) ft = stamp;
         else GetSystemTimeAsFileTime(&ft);
@@ -1782,9 +1995,23 @@ int applet_ln(int argc, char **argv) {
     char *linkname;
     if (argc - i >= 2) linkname = xstrdup(argv[i + 1]);
     else linkname = path_basename(target);
+    if (!ws_dir_writable(linkname)) {
+        errf("ln: failed to create link '%s': Permission denied\n", linkname);
+        xfree(linkname);
+        return 1;
+    }
     if (force) {
         wchar_t *w = path_to_win(linkname);
-        DeleteFileW(w);
+        DWORD attr = GetFileAttributesW(w);
+        if (attr != INVALID_FILE_ATTRIBUTES) {
+            if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+                if (attr & FILE_ATTRIBUTE_REPARSE_POINT) RemoveDirectoryW(w);
+                /* 普通目录不删，让后面的创建调用报 File exists，避免 ln -f 误删目录 */
+            } else if (!DeleteFileW(w)) {
+                clear_readonly(w);
+                DeleteFileW(w);
+            }
+        }
         xfree(w);
     }
     int status = 0;
@@ -1846,6 +2073,8 @@ int applet_ln(int argc, char **argv) {
         wchar_t *wt = path_to_win(target);
         wchar_t *wl = path_to_win(linkname);
         if (!CreateHardLinkW(wl, wt, NULL)) {
+            DWORD e = GetLastError();
+            ws_seterr_from_win32(e);
             errf("ln: failed to create hard link '%s': %s\n", linkname, ws_strerror());
             status = 1;
         }
@@ -1860,51 +2089,65 @@ int applet_ln(int argc, char **argv) {
 /* ----------------------------------------------------------------- chmod */
 
 /* 0 ok, 1 failure already reported, -1 denied: the caller may forward the whole
-   command to the daemon instead of complaining about permissions */
-static int apply_mode_bits(const char *path, int bits, int verbose) {
+   command to the daemon instead of complaining about permissions.
+   report: 0 quiet, 1 -v (print retained too), 2 -c (print only when changed);
+   silent: -f, suppress diagnostics but keep the failure status. */
+static int apply_mode_bits(const char *path, int bits, int oldbits, int report, int silent) {
     wchar_t *w = path_to_win(path);
-    DWORD attr = GetFileAttributesW(w);
+    DWORD attr = w ? GetFileAttributesW(w) : INVALID_FILE_ATTRIBUTES;
     if (attr == INVALID_FILE_ATTRIBUTES) {
-        errf("chmod: cannot access '%s': No such file or directory\n", path);
+        DWORD err = GetLastError();
+        if (!silent) errf("chmod: cannot access '%s': %s\n", path,
+                          err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND
+                              ? "No such file or directory" : ws_strerror());
         xfree(w);
         return 1;
     }
-    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        /* 目录不设只读属性，否则里面的文件没法再增删 */
-        if (bits & 0200) attr &= ~FILE_ATTRIBUTE_READONLY;
-        else attr |= FILE_ATTRIBUTE_READONLY;
-        if (!SetFileAttributesW(w, attr)) {
+    int isdir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    DWORD base_attr = attr & ~(DWORD)FILE_ATTRIBUTE_READONLY;
+    if (!isdir && (attr & FILE_ATTRIBUTE_READONLY)) {
+        /* 必须先摘掉 READONLY 才能可靠写模式 ADS（详见 util.c ws_mode_apply） */
+        if (!SetFileAttributesW(w, base_attr)) {
             DWORD err = GetLastError();
             xfree(w);
             if (err == ERROR_ACCESS_DENIED) return -1;
-            errf("chmod: changing permissions of '%s': %s\n", path, ws_strerror());
+            if (!silent) errf("chmod: changing permissions of '%s': %s\n", path, ws_strerror());
+            return 1;
+        }
+    }
+    /* 写模式流（目录不设只读属性，否则里面的文件没法再增删） */
+    ws_mode_store_write(path, (unsigned)bits);
+    if (!isdir && !(bits & 0200)) {
+        if (!SetFileAttributesW(w, base_attr | FILE_ATTRIBUTE_READONLY)) {
+            DWORD err = GetLastError();
+            xfree(w);
+            if (err == ERROR_ACCESS_DENIED) return -1;
+            if (!silent) errf("chmod: changing permissions of '%s': %s\n", path, ws_strerror());
             return 1;
         }
     }
     xfree(w);
-    /* 完整 mode 存进 ADS，stat/ls 才看得见 640 这样的值 */
-    ws_mode_store_write(path, (unsigned)bits);
-    if (verbose) outf("mode of '%s' changed to %04o\n", path, bits);
+    if (report == 1) {
+        if (oldbits == bits) outf("mode of '%s' retained as %04o\n", path, bits);
+        else outf("mode of '%s' changed to %04o\n", path, bits);
+    } else if (report == 2 && oldbits != bits) {
+        outf("mode of '%s' changed to %04o\n", path, bits);
+    }
     return 0;
 }
 
-/* 取一个已存在路径当前的 mode（用于 u+x 这类相对改动） */
+/* 取一个已存在路径当前的 mode（用于 u+x 这类相对改动）。
+   不能对目录强行补 0111：chmod 444 dd 后的模式就是 0444，否则 chmod u+x dd
+   会凭空多出 g/o 的 x（变成 0555 而不是 0544）。 */
 static int current_mode(const char *path) {
-    direntry e;
-    memset(&e, 0, sizeof(e));
-    int isdir = ws_is_dir(path);
-    if (ws_entry_info(path, &e) != 0) {
-        e.is_dir = isdir;
-        e.attrs = isdir ? FILE_ATTRIBUTE_DIRECTORY : 0;
-    }
-    unsigned long bits = ws_mode_bits(path, &e);
-    if (e.name) xfree(e.name);
-    return isdir ? (int)(bits | 0111) : (int)bits;
+    return (int)ws_mode_bits(path, NULL);
 }
 
 /* 逐子句解析 u/g/o/a + - = 权限，who 每遇到逗号重置（GNU 语义）。
- * X 只在目录或当前已有任一执行位时才生效（所以对普通 644 文件 a+X 不加 x）。 */
+ * X 只在目录或当前已有任一执行位时才生效（所以对普通 644 文件 a+X 不加 x）。
+ * 返回 -1 表示模式串非法（未知字符、缺少运算符或权限），不能静默当作无操作。 */
 static int symbolic_mode(int cur, const char *spec, int isdir) {
+    if (!spec || !*spec) return -1;
     int mode = cur;
     const char *p = spec;
     while (*p) {
@@ -1917,16 +2160,21 @@ static int symbolic_mode(int cur, const char *spec, int isdir) {
             p++;
         }
         if (!who) who = 7;
+        if (*p == 0 || *p == ',') return -1;
         while (*p && *p != ',') {
             int op = *p++;
-            int perm = 0, upper_x = 0;
+            if (op != '+' && op != '-' && op != '=') return -1;
+            int perm = 0, upper_x = 0, saw_perm = 0;
             while (*p && *p != ',' && *p != '+' && *p != '-' && *p != '=') {
+                saw_perm = 1;
                 if (*p == 'r') perm |= 4;
                 else if (*p == 'w') perm |= 2;
                 else if (*p == 'x') perm |= 1;
                 else if (*p == 'X') upper_x = 1;
+                else return -1;
                 p++;
             }
+            if (op != '=' && !saw_perm) return -1;
             if (upper_x && (isdir || (mode & 0111))) perm |= 1;
             if (op == '+') {
                 if (who & 1) mode |= perm << 6;
@@ -1947,16 +2195,37 @@ static int symbolic_mode(int cur, const char *spec, int isdir) {
     return mode;
 }
 
-static int chmod_tree(const char *dir, int bits, int verbose) {
+/* 对一个路径应用 fixed 或 symbolic 模式；返回 0/1/-1（-1=被拒，可转发）。 */
+static int chmod_one(const char *path, int fixed, const char *modestr,
+                     int report, int silent) {
+    int oldbits = current_mode(path);
+    int isdir = ws_is_dir(path);
+    int bits = fixed >= 0 ? fixed : symbolic_mode(oldbits, modestr, isdir);
+    if (bits < 0) {
+        if (!silent) errf("chmod: invalid mode: '%s'\n", modestr);
+        return 1;
+    }
+    int rc = apply_mode_bits(path, bits, oldbits, report, silent);
+    if (rc == 0 && oldbits != bits) {
+        /* 改完目录自身模式后，后续递归已按后序完成，不受影响 */
+    }
+    return rc;
+}
+
+static int chmod_tree(const char *dir, int fixed, const char *modestr,
+                      int report, int silent) {
     wchar_t *wroot = path_to_win(dir);
     DWORD root_attrs = wroot ? GetFileAttributesW(wroot) : INVALID_FILE_ATTRIBUTES;
     xfree(wroot);
     if (root_attrs != INVALID_FILE_ATTRIBUTES &&
         (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT))
-        return apply_mode_bits(dir, bits, verbose);
+        return chmod_one(dir, fixed, modestr, report, silent);
     diriter it;
-    if (dir_open(&it, dir) < 0) return 1;
-    int status = 0;
+    if (dir_open(&it, dir) < 0) {
+        if (!silent) errf("chmod: cannot read directory '%s': Permission denied\n", dir);
+        return 1;
+    }
+    int status = 0, denied = 0;
     direntry e;
     while (dir_next(&it, &e) > 0) {
         if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0) {
@@ -1964,13 +2233,17 @@ static int chmod_tree(const char *dir, int bits, int verbose) {
             continue;
         }
         char *sub = path_join(dir, e.name);
-        if (e.is_dir && !e.is_link) status |= chmod_tree(sub, bits, verbose);
-        status |= apply_mode_bits(sub, bits, verbose);
+        int st = 0;
+        if (e.is_dir && !e.is_link) st = chmod_tree(sub, fixed, modestr, report, silent);
+        int one = chmod_one(sub, fixed, modestr, report, silent);
+        if (one < 0) denied = 1;
+        else if (one != 0) st = 1;
+        if (st != 0) status = 1;
         xfree(sub);
         xfree(e.name);
     }
     dir_close(&it);
-    return status;
+    return denied ? -1 : status;
 }
 
 /* chmod — 修改权限位。
@@ -1978,7 +2251,7 @@ static int chmod_tree(const char *dir, int bits, int verbose) {
  * 要点：支持 ugoa/rwx 与八进制；Windows 只能落地只读位，其余位记录在备用流。
  */
 int applet_chmod(int argc, char **argv) {
-    int recursive = 0, verbose = 0;
+    int recursive = 0, verbose = 0, changes_only = 0, silent = 0;
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -1998,37 +2271,61 @@ int applet_chmod(int argc, char **argv) {
         if (!optlike) break;
         for (const char *p = a + 1; *p; p++) {
             if (*p == 'R') recursive = 1;
-            else if (*p == 'v') verbose = 1;
+            else if (*p == 'v') { verbose = 1; changes_only = 0; }
+            else if (*p == 'c') { changes_only = 1; verbose = 0; }
+            else if (*p == 'f') silent = 1;
         }
     }
     if (argc - i < 2) {
-        errf("chmod: missing operand\n");
+        if (!silent) errf("chmod: missing operand\n");
         return 1;
     }
     const char *modestr = argv[i++];
     int fixed = -1;
-    if (modestr[0] >= '0' && modestr[0] <= '7') fixed = (int)strtol(modestr, NULL, 8);
+    int all_octal = modestr[0] >= '0' && modestr[0] <= '7';
+    for (const char *p = modestr; *p; p++)
+        if (*p < '0' || *p > '7') { all_octal = 0; break; }
+    if (all_octal) {
+        char *end = NULL;
+        unsigned long v = strtoul(modestr, &end, 8);
+        if (!end || *end || v > 07777UL) all_octal = 0;
+        else fixed = (int)v;
+    }
+    if (fixed < 0) {
+        /* 先按符号模式或合法八进制校验；非法模式串不进入逐文件循环 */
+        int probe = symbolic_mode(0, modestr, 0);
+        if (probe < 0) {
+            if (!silent) errf("chmod: invalid mode: '%s'\n", modestr);
+            return 1;
+        }
+    }
     int status = 0;
+    int report = verbose ? 1 : (changes_only ? 2 : 0);
     for (; i < argc; i++) {
         if (!ws_file_exists(argv[i])) {
-            errf("chmod: cannot access '%s': No such file or directory\n", argv[i]);
+            if (!silent)
+                errf("chmod: cannot access '%s': No such file or directory\n", argv[i]);
             status = 1;
             continue;
         }
         int isdir = ws_is_dir(argv[i]);
-        int bits = fixed >= 0 ? fixed : symbolic_mode(current_mode(argv[i]), modestr, isdir);
-        int st = 0;
-        if (recursive && isdir) st = chmod_tree(argv[i], bits, verbose);
-        int one = apply_mode_bits(argv[i], bits, verbose);
-        if (one < 0 || st < 0) {
+        int one = 0;
+        if (recursive && isdir)
+            one = chmod_tree(argv[i], fixed, modestr, report, silent);
+        int self = chmod_one(argv[i], fixed, modestr, report, silent);
+        if (one < 0 || self < 0) {
             /* only an explicit root context (su) may forward; a cached sudo
                token never turns "permission denied" into SYSTEM here */
             int frc = 1;
             if (ws_elevate_forward(argc, argv, &frc)) return frc;
-            errf("chmod: changing permissions of '%s': Permission denied\n", argv[i]);
-            one = 1;
+            if (!silent)
+                errf("chmod: changing permissions of '%s': Permission denied\n", argv[i]);
+            self = 1;
+        } else if (self != 0) {
+            self = 1;
         }
-        status |= one;
+        status |= self;
+        if (one == 1) status = 1;
     }
     return status;
 }
@@ -2075,7 +2372,8 @@ static int set_owner_group(const char *path, PSID owner, PSID group, int verbose
     return 0;
 }
 
-static int chown_tree(const char *path, PSID owner, PSID group, int verbose) {
+static int chown_tree(const char *path, PSID owner, PSID group, int verbose,
+                      const char *name, int *child_failed) {
     /* 重解析点（符号链接、junction）只改链接本身，绝不跟进去：否则一个指回
        父目录的 junction 会让 -R 无限递归，最终耗尽线程栈。 */
     wchar_t *wpath = path_to_win(path);
@@ -2090,13 +2388,20 @@ static int chown_tree(const char *path, PSID owner, PSID group, int verbose) {
         while (dir_next(&it, &e) > 0) {
             if (strcmp(e.name, ".") && strcmp(e.name, "..")) {
                 char *sub = path_join(path, e.name);
-                if (e.is_link) set_owner_group(sub, owner, group, verbose);
-                else chown_tree(sub, owner, group, verbose);
+                int rc = e.is_link ? set_owner_group(sub, owner, group, verbose)
+                                   : chown_tree(sub, owner, group, verbose, name, child_failed);
+                if (rc != 0) {
+                    errf("%s: changing ownership of '%s': Permission denied\n", name, sub);
+                    *child_failed = 1;
+                }
                 xfree(sub);
             }
             xfree(e.name);
         }
         dir_close(&it);
+    } else {
+        errf("%s: cannot read directory '%s': Permission denied\n", name, path);
+        *child_failed = 1;
     }
     return set_owner_group(path, owner, group, verbose);
 }
@@ -2145,9 +2450,11 @@ static int chown_common(int argc, char **argv, int group_only, const char *name)
     int status = 0;
     if (!bad) {
         for (; i < argc; i++) {
+            int child_failed = 0;
             int rc = recursive && ws_is_dir(argv[i])
-                         ? chown_tree(argv[i], owner, group, verbose)
+                         ? chown_tree(argv[i], owner, group, verbose, name, &child_failed)
                          : set_owner_group(argv[i], owner, group, verbose);
+            if (child_failed) status = 1;
             if (rc != 0) {
                 if (!ws_file_exists(argv[i])) {
                     errf("%s: cannot access '%s': No such file or directory\n", name, argv[i]);
@@ -3499,6 +3806,13 @@ int applet_mktemp(int argc, char **argv) {
         sb_adds(&path, template);
     }
 
+    if (!dry && !ws_dir_writable(sb_cstr(&path))) {
+        errf("mktemp: failed to create %s via template '%s': Permission denied\n",
+             make_dir ? "directory" : "file", template);
+        sb_free(&path);
+        return 1;
+    }
+
     for (int attempt = 0; attempt < 128; attempt++) {
         char *cand = xstrdup(sb_cstr(&path));
         if (mktemp_fill_x(cand) < 0) {
@@ -3520,6 +3834,8 @@ int applet_mktemp(int argc, char **argv) {
         }
         xfree(w);
         if (ok) {
+            /* GNU mktemp 创建的文件默认 0600、目录 0700，不跟着 umask 放宽 */
+            if (!dry) ws_mode_apply(cand, make_dir ? 0700u : 0600u);
             out(cand);
             out("\n");
             xfree(cand);
@@ -3573,11 +3889,15 @@ static int truncate_size(const char *s, long long *out, int *rel) {
  */
 int applet_truncate(int argc, char **argv) {
     long long size = -1;
-    int rel = 0, have_size = 0;
+    int rel = 0, have_size = 0, no_create = 0;
     const char *ref = NULL;
     int i = 1;
     for (; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--no-create") == 0) {
+            no_create = 1;
+            continue;
+        }
         if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             i++;
             if (truncate_size(argv[i], &size, &rel) < 0) {
@@ -3590,6 +3910,14 @@ int applet_truncate(int argc, char **argv) {
         if (strncmp(argv[i], "-s", 2) == 0 && argv[i][2]) {
             if (truncate_size(argv[i] + 2, &size, &rel) < 0) {
                 errf("truncate: invalid number: '%s'\n", argv[i] + 2);
+                return 1;
+            }
+            have_size = 1;
+            continue;
+        }
+        if (strncmp(argv[i], "--size=", 7) == 0) {
+            if (truncate_size(argv[i] + 7, &size, &rel) < 0) {
+                errf("truncate: invalid number: '%s'\n", argv[i] + 7);
                 return 1;
             }
             have_size = 1;
@@ -3612,7 +3940,10 @@ int applet_truncate(int argc, char **argv) {
             ref = v;
             continue;
         }
-        if (argv[i][0] == '-') continue;
+        if (argv[i][0] == '-' && argv[i][1]) {
+            errf("truncate: invalid option -- '%s'\n", argv[i]);
+            return 1;
+        }
         break;
     }
     if (ref) {
@@ -3637,10 +3968,27 @@ int applet_truncate(int argc, char **argv) {
     }
     int status = 0;
     for (; i < argc; i++) {
+        wchar_t *probe = path_to_win(argv[i]);
+        DWORD pattr = probe ? GetFileAttributesW(probe) : INVALID_FILE_ATTRIBUTES;
+        xfree(probe);
+        int fresh = pattr == INVALID_FILE_ATTRIBUTES;
+        if (fresh && no_create) continue;
+        if (fresh) {
+            if (!ws_dir_writable(argv[i])) {
+                errf("truncate: cannot open '%s': Permission denied\n", argv[i]);
+                status = 1;
+                continue;
+            }
+        } else if (!ws_file_writable(argv[i])) {
+            errf("truncate: cannot open '%s': Permission denied\n", argv[i]);
+            status = 1;
+            continue;
+        }
         wchar_t *w = path_to_win(argv[i]);
         HANDLE h = CreateFileW(w, GENERIC_WRITE | GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                               no_create ? OPEN_EXISTING : OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
         xfree(w);
         if (h == INVALID_HANDLE_VALUE) {
             DWORD err = GetLastError();
@@ -3650,6 +3998,7 @@ int applet_truncate(int argc, char **argv) {
             status = 1;
             continue;
         }
+        if (fresh) ws_mode_apply(argv[i], 0666u & ~ws_umask_get());
         long long target = size;
         if (rel) {
             /* GNU 允许 -s +N / -s -N / -s -N% 之类的相对尺寸 */
@@ -3660,8 +4009,14 @@ int applet_truncate(int argc, char **argv) {
         }
         LARGE_INTEGER li;
         li.QuadPart = target;
-        SetFilePointerEx(h, li, NULL, FILE_BEGIN);
-        SetEndOfFile(h);
+        if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN) || !SetEndOfFile(h)) {
+            DWORD err = GetLastError();
+            CloseHandle(h);
+            ws_seterr_from_win32(err);
+            errf("truncate: failed to truncate '%s': %s\n", argv[i], ws_strerror());
+            status = 1;
+            continue;
+        }
         CloseHandle(h);
     }
     return status;

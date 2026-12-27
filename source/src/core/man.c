@@ -58,19 +58,21 @@ static const ws_doc g_docs[] = {
  "  -t 目录  把全部源复制进该目录（目标写在选项里）\n"
  "  -T  把目标当作文件而不是目录\n"
  "  -d/-P  复制符号链接本身  -L  跟随符号链接复制目标",
- "基于 CopyFileW；复制 ACL 之外的内容；新建目标会套用 umask 的只读位。\n"
+ "基于 CopyFileW；新建目标按源模式去掉 umask（777 源在 umask 022 下复制为 755），覆盖已有\n"
+ "文件保留目标模式，-p 保留源模式与时间戳；目标不可写时报 Permission denied，-f 可在父目\n"
+ "录可写时先删只读目标再新建；-i 覆盖前从 stdin 读一行确认。\n"
  "符号链接按重解析点原样复制（-P）或跟随目标（-L），与 GNU cp 对应。",
  "mv(1) ln(1) dd(1)"},
 
 {"mv", "移动或改名",
  "mv [-finv] [-t 目录] 源... 目标",
- "同卷内改名，跨卷时先复制再删除源。",
- "  -f  直接覆盖\n"
- "  -i  覆盖前询问\n"
+ "同卷内改名，默认覆盖已有目标；跨卷时先复制再删除源，删源失败会报错而不是假装成功。",
+ "  -f  直接覆盖（并尝试替换只读目标）\n"
+ "  -i  目标存在时先询问\n"
  "  -n  不覆盖已存在的目标\n"
  "  -v  显示每个动作\n"
  "  -t 目录  把全部源移动到该目录",
- NULL, "cp(1) rm(1)"},
+ "源或目标父目录缺少 w+x 时直接报 Permission denied，不会越过权限位。", "cp(1) rm(1)"},
 
 {"rm", "删除文件或目录",
  "rm [-rRfidv] 文件...",
@@ -86,18 +88,21 @@ static const ws_doc g_docs[] = {
  "mkdir [-pv] [-m 模式] 目录...",
  "逐层创建目录；已存在时报错，除非给了 -p。",
  "  -p  递归创建，已存在不报错\n"
- "  -m  指定模式，如 -m 700 或 -m700\n"
+ "  -m  指定模式，支持八进制（700）或符号形式（u=rwx,g=rx,o=）；非法模式报错\n"
  "  -v  显示创建的目录",
  "路径中有一级是普通文件时报 Not a directory，已存在时报 File exists（与 Linux 一致）；\n"
- "默认模式是 0777 去掉 umask，-m 给的值会写进目录的 NTFS 数据流，stat 能原样读回；\n"
- "不支持数据流的卷（FAT、部分网络盘）上退化为按 umask 推算。", "rmdir(1) touch(1)"},
+ "默认模式是 0777 去掉 umask，-m 给的值写进目录的 NTFS 数据流，stat 能原样读回；-m 只作用于\n"
+ "新建目录，已存在目录不改模式。-p 的中间目录用默认模式，最终目录才用 -m。父目录缺少 w+x\n"
+ "时直接报 Permission denied。不支持数据流的卷（FAT、部分网络盘）上退化为按 umask 推算。", "rmdir(1) touch(1)"},
 
 {"rmdir", "删除空目录",
- "rmdir [-pv] 目录...",
+ "rmdir [-pv] [--ignore-fail-on-non-empty] 目录...",
  "只删空目录，非空时报 Directory not empty。",
  "  -p  连同变空的父目录一起删\n"
- "  -v  显示每个删除动作",
- NULL, "mkdir(1) rm(1)"},
+ "  -v  显示每个删除动作\n"
+ "  --ignore-fail-on-non-empty  只忽略“目录非空”错误，权限/不存在仍报错",
+ "删除目录条目要求其父目录可写；空目录本身是 0555 也能被父目录是 0755 的用户删掉。",
+ "mkdir(1) rm(1)"},
 
 {"touch", "更新时间戳或建空文件",
  "touch [-acm] [-d 时间|-r 文件|-t 时间] 文件...",
@@ -109,7 +114,8 @@ static const ws_doc g_docs[] = {
  "  -r  取另一文件的时间\n"
  "  -t  用 [[CC]YY]MMDDhhmm[.ss] 形式的时间\n"
  "  -v  显示每个动作",
- "目录也能被 touch（只更新时间）；新建文件套用 umask 的只读位。", "stat(1) mkdir(1)"},
+ "新建文件要求父目录可写并按 umask 落只读位；已有文件由属主更新时间（Linux utimensat 语义，\n"
+"0444 也可 touch 时间戳；写内容仍被权限位拒绝）。-c 遇不存在文件静默跳过。", "stat(1) mkdir(1)"},
 
 {"ln", "建立链接",
  "ln [-sfv] 目标 链接名",
@@ -117,20 +123,27 @@ static const ws_doc g_docs[] = {
  "  -s  符号链接而非硬链接\n"
  "  -f  已存在时覆盖\n"
  "  -v  显示建立的链接",
- "没有开发者模式或管理员权限时，符号链接对文件目标降级为硬链接并提示，目录目标报 Operation not permitted。",
+ "没有开发者模式或管理员权限时，符号链接对文件目标降级为硬链接并提示，目录目标报 Operation not permitted。\n"
+"-f 只删已存在的文件/重解析点（含只读文件），不会误删普通目录；链接所在父目录缺少 w+x 时\n"
+"直接报 Permission denied。硬链接失败按 Win32 错误码给出真实原因。",
  "link(1) readlink(1)"},
 
 {"chmod", "修改权限位",
  "chmod [-R] 模式 文件...",
  "模式可以是八进制（755）或 u+x 形式。",
- "  -R  递归\n"
- "  u/g/o/a 与 + - = 的符号形式（逗号分句，各自独立解析）",
+ "  -R  递归（符号模式按每个文件自己的当前模式分别计算）\n"
+ "  -v  输出每个文件的模式（未变则输出 retained）\n"
+ "  -c  只输出确实发生变化的文件\n"
+ "  -f  静默错误信息，但仍返回非零状态\n"
+ "  u/g/o/a 与 + - = 的符号形式（逗号分句，各自独立解析）；非法字符/缺少权限报 invalid mode",
  "模式写入 NTFS 备用数据流 文件:winshell.mode，因此 chmod 640 之后 stat -c %a 与 ls -l 都能\n"
- "看到 640；只有 owner-write 位另有落地（文件只读属性）。不支持数据流的卷上退化为只读位。\n"
- "执行位会真正控制外部程序：去掉全部 x 位（如 chmod 644 foo.exe 或 chmod a-x foo）后，\n"
- "直接运行、经 PATH 查找或命中 hash 缓存都会报 Permission denied（退出码 126），test -x、\n"
- "command -v、which 也认为它不可执行；chmod +x 后恢复。未 chmod 过的 .exe/.bat/.cmd/.com\n"
- "按扩展名默认带执行位，不受影响。",
+ "看到 640；owner-write 位同步到文件只读属性（000/444 先写 ADS 再落只读，避免 ADS 被截断\n"
+ "退化成 444）；目录不设只读属性，chmod 444 dd 后 chmod u+x dd 得 544 而不是 555。\n"
+ "读/写/目录 w+x 位真正约束打开、重定向、cp/rm/mv/mkdir/rmdir/touch/ln/truncate/shred 等\n"
+ "文件操作；root 上下文（su/守护进程）像 Linux root 一样绕过 DAC。执行位真正控制外部程序：\n"
+ "去掉全部 x 位（如 chmod 644 foo.exe 或 chmod a-x foo）后，直接运行、经 PATH 查找或命中\n"
+ "hash 缓存都会报 Permission denied（退出码 126），test -x、command -v、which 也认为它\n"
+ "不可执行；chmod +x 后恢复。未 chmod 过的 .exe/.bat/.cmd/.com 按扩展名默认带执行位。",
  "ls(1) stat(1)"},
 
 {"chown", "修改文件所有者与所属组",
@@ -237,25 +250,29 @@ static const ws_doc g_docs[] = {
  "  -d  创建目录而不是文件\n"
  "  -p  指定目录（与 -t 同用时 -p 优先）\n"
  "  -t  用系统临时目录  -u  只生成名字不落地",
- NULL, "touch(1)"},
+ "实际创建的文件模式固定为 0600、目录 0700，不随 umask 放宽；所在目录缺少 w+x 时报\n"
+ "Permission denied；-u 只查重不写盘，不要求目录可写。", "touch(1)"},
 
 {"truncate", "调整文件大小",
- "truncate [-s 大小 | -r 参考文件] 文件...",
- "把文件截断或扩展到指定长度；文件不存在时创建。",
+ "truncate [-c] [-s 大小 | -r 参考文件] 文件...",
+ "把文件截断或扩展到指定长度；文件不存在时创建（-c 时不创建并静默跳过）。",
+ "  -c  不创建不存在的文件\n"
  "  -s  大小。+N/-N 表示相对当前大小加减；可带 K/M/G/T 后缀\n"
  "      （大写按 1024，小写按 1000）\n"
  "  -r  取参考文件的大小",
- NULL, "dd(1)"},
+ "已有文件要求可写，新建要求父目录可写，否则报 Permission denied；未知选项报 invalid option。\n"
+ "SetFilePointerEx/SetEndOfFile 失败会报告真实错误，不再静默成功。", "dd(1)"},
 
 {"link", "建立硬链接",
  "link 目标 链接名",
  "用 CreateHardLinkW 建硬链接，只能引用同卷文件。",
- NULL, NULL, "ln(1) unlink(1)"},
+ NULL, "链接所在目录缺少 w+x 时报 Permission denied。", "ln(1) unlink(1)"},
 
 {"unlink", "删除一个目录项",
  "unlink 文件",
  "只删一个文件；给目录时报 Is a directory。",
- NULL, "与 rm 的差别是它不做递归、不接受多个操作数。", "rm(1) link(1)"},
+ NULL, "目标目录缺少 w+x 时报 Permission denied；与 rm 的差别是它不做递归、不接受多个操作数。",
+ "rm(1) link(1)"},
 
 /* -------------------------------------------------------------- 文本 20 */
 {"head", "输出开头若干行",
@@ -601,13 +618,16 @@ static const ws_doc g_docs[] = {
  "conv 只做字节级转换；notrunc 保留输出文件尾部内容，只有省略时才会截断。统计行只报记录数与字节数，不含 GNU 的耗时/速率。", "cp(1) truncate(1)"},
 
 {"shred", "覆写后删除",
- "shred [-n N] [-z] [-u] [-v] 文件...",
+ "shred [-f] [-n N] [-z] [-u] [-v] 文件...",
  "用随机数据多遍覆写，再按需删除。",
- "  -n  覆写遍数，默认 3\n"
+ "  -n  覆写遍数，默认 3（非负整数，非法值报错）\n"
  "  -z  最后补一遍零\n"
- "  -u  覆写后删除\n"
- "  -v  显示进度",
- "Windows 无法保证物理擦除，只能覆写数据区；SSD 的磨损均衡也可能留下旧块。",
+ "  -u  覆写后删除（父目录需可写）\n"
+ "  -v  显示进度\n"
+ "  -f  允许写只读文件：先补上写位/清只读属性再覆写",
+ "没有 -f 时要求文件可写，只读文件报 Permission denied；-f 才会改写权限位并清掉 Windows\n"
+ "只读属性。-u 删除前同样检查父目录权限。Windows 无法保证物理擦除，只能覆写数据区；\n"
+ "SSD 的磨损均衡也可能留下旧块。",
  "rm(1)"},
 
 {"join", "按字段连接两个文件",

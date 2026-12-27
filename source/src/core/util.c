@@ -17,6 +17,7 @@
  * ==========================================================================*/
 #include "ws.h"
 #include "shell.h"
+#include "elevate.h"
 #include <stdarg.h>
 #include <ctype.h>
 #include <time.h>
@@ -1257,6 +1258,15 @@ int fs_open_read(const char *path, HANDLE *out) {
         errno = ENOENT;
         return -1;
     }
+    if (!ws_is_named_pipe_path(path)) {
+        DWORD a = GetFileAttributesW(w);
+        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY) &&
+            !ws_file_readable(path)) {
+            xfree(w);
+            errno = EACCES;
+            return -1;
+        }
+    }
     HANDLE h = ws_is_named_pipe_path(path)
                    ? open_named_pipe_client(w, GENERIC_READ)
                    : CreateFileW(w, GENERIC_READ,
@@ -1321,7 +1331,19 @@ int fs_open_write_flags(const char *path, int append, int notrunc, HANDLE *out) 
         *out = h;
         return 0;
     }
-    int existed = GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
+    DWORD attr = GetFileAttributesW(w);
+    int existed = attr != INVALID_FILE_ATTRIBUTES;
+    if (existed) {
+        if (!(attr & FILE_ATTRIBUTE_DIRECTORY) && !ws_file_writable(path)) {
+            xfree(w);
+            errno = EACCES;
+            return -1;
+        }
+    } else if (!ws_dir_writable(path)) {
+        xfree(w);
+        errno = EACCES;
+        return -1;
+    }
     /* FILE_SHARE_DELETE is what makes POSIX semantics possible: `rm`/`mv` may
        unlink a file another process still has open for writing */
     HANDLE h = CreateFileW(w, GENERIC_WRITE,
@@ -1363,7 +1385,20 @@ int fs_open_rdwr(const char *path, HANDLE *out) {
         *out = h;
         return 0;
     }
-    int existed = GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
+    DWORD attr = GetFileAttributesW(w);
+    int existed = attr != INVALID_FILE_ATTRIBUTES;
+    if (existed) {
+        if (!(attr & FILE_ATTRIBUTE_DIRECTORY) &&
+            (!ws_file_readable(path) || !ws_file_writable(path))) {
+            xfree(w);
+            errno = EACCES;
+            return -1;
+        }
+    } else if (!ws_dir_writable(path)) {
+        xfree(w);
+        errno = EACCES;
+        return -1;
+    }
     HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1877,6 +1912,55 @@ unsigned ws_mode_bits(const char *path, const direntry *e) {
     return base;
 }
 
+int ws_mode_apply(const char *path, unsigned bits) {
+    if (!path || !*path) return -1;
+    wchar_t *w = path_to_win(path);
+    if (!w) return -1;
+    DWORD attr = GetFileAttributesW(w);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        xfree(w);
+        SetLastError(err);
+        ws_seterr_from_win32(err);
+        return -1;
+    }
+    int isdir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    DWORD base_attr = attr & ~(DWORD)FILE_ATTRIBUTE_READONLY;
+    /* 只读文件上带 GENERIC_WRITE 打开备用数据流会被 Windows 拒绝/截断，
+       所以必须先把 READONLY 摘掉、写完模式流、最后按 0200 决定是否恢复；
+       否则 chmod 444/000 的模式流永远写不进去，回退值又把 000 误算成 444。 */
+    if (!isdir && (attr & FILE_ATTRIBUTE_READONLY)) {
+        if (!SetFileAttributesW(w, base_attr)) {
+            DWORD err = GetLastError();
+            xfree(w);
+            SetLastError(err);
+            ws_seterr_from_win32(err);
+            return -1;
+        }
+    }
+    if (!isdir && !(bits & 0200u)) {
+        /* 先写 ADS，再落只读属性 */
+        xfree(w);
+        ws_mode_store_write(path, bits);
+        wchar_t *w2 = path_to_win(path);
+        if (!w2) return -1;
+        DWORD cur = GetFileAttributesW(w2);
+        if (cur == INVALID_FILE_ATTRIBUTES) cur = base_attr;
+        if (!SetFileAttributesW(w2, cur | FILE_ATTRIBUTE_READONLY)) {
+            DWORD err = GetLastError();
+            xfree(w2);
+            SetLastError(err);
+            ws_seterr_from_win32(err);
+            return -1;
+        }
+        xfree(w2);
+        return 0;
+    }
+    xfree(w);
+    ws_mode_store_write(path, bits);
+    return 0;
+}
+
 int ws_file_executable(const char *path) {
     if (!path || !*path) return 0;
     wchar_t *w = path_to_win(path);
@@ -1884,6 +1968,60 @@ int ws_file_executable(const char *path) {
     xfree(w);
     if (a == INVALID_FILE_ATTRIBUTES) return 0;
     return (ws_mode_bits(path, NULL) & 0111UL) != 0;
+}
+
+/* 读/写位按属主位判断（当前账户在单项身份映射里固定为属主）：chmod 000
+   后 cat 与重定向失败，chmod 444 后写入失败，目录 0555 下不能增删条目。
+   root 上下文（su 或守护进程的 SYSTEM 子进程）像 Linux root 一样绕过读/
+   写/目录 DAC 检查；执行仍要求文件本身至少有一个 x 位。 */
+int ws_file_readable(const char *path) {
+    if (!path || !*path) return 0;
+    wchar_t *w = path_to_win(path);
+    DWORD a = GetFileAttributesW(w);
+    xfree(w);
+    if (a == INVALID_FILE_ATTRIBUTES) return 0;
+    if (ws_root_context()) return 1;
+    return (ws_mode_bits(path, NULL) & 0400UL) != 0;
+}
+
+int ws_file_writable(const char *path) {
+    if (!path || !*path) return 0;
+    wchar_t *w = path_to_win(path);
+    DWORD a = GetFileAttributesW(w);
+    xfree(w);
+    if (a == INVALID_FILE_ATTRIBUTES) return 0;
+    if (ws_root_context()) return 1;
+    return (ws_mode_bits(path, NULL) & 0200UL) != 0;
+}
+
+/* 取 path 的父目录（保留 POSIX 或 Win32 分隔符风格），用于检查创建/删除
+   条目所需的目录 w+x 权限；没有父目录时返回 "."。 */
+static char *ws_parent_dup(const char *path) {
+    size_t len = strlen(path);
+    while (len > 1 && (path[len - 1] == '/' || path[len - 1] == '\\')) len--;
+    size_t cut = len;
+    while (cut > 0 && path[cut - 1] != '/' && path[cut - 1] != '\\') cut--;
+    if (cut == 0) return xstrdup(".");
+    if (cut == 1) return xstrndup(path, 1);
+    if (cut == 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\'))
+        return xstrndup(path, 3);
+    while (cut > 1 && (path[cut - 1] == '/' || path[cut - 1] == '\\')) cut--;
+    return xstrndup(path, cut);
+}
+
+int ws_dir_writable(const char *path) {
+    if (!path || !*path) return 1;
+    if (ws_root_context()) return 1;
+    char *parent = ws_parent_dup(path);
+    int ok = 1;
+    /* 父目录不存在或不是目录时交给后续 Win32 调用报告真实错误（ENOENT/
+       Not a directory），这里只拦“目录存在但模式位禁止写入”的情况。 */
+    if (ws_is_dir(parent)) {
+        unsigned m = ws_mode_bits(parent, NULL);
+        ok = ((m & 0200UL) != 0) && ((m & 0100UL) != 0);
+    }
+    xfree(parent);
+    return ok;
 }
 
 /* FILETIME（1601 起、100ns）→ Unix 秒（1970 起）。先减 epoch 差再除，

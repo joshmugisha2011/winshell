@@ -476,7 +476,7 @@ static int shred_pass(HANDLE h, unsigned long long size, int zero) {
  * 要点：不承诺擦除日志、影子副本或 SSD 残留块。
  */
 int applet_shred(int argc, char **argv) {
-    int passes = 3, zero = 0, remove_after = 0, verbose = 0;
+    int passes = 3, zero = 0, remove_after = 0, verbose = 0, force = 0;
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -490,18 +490,27 @@ int applet_shred(int argc, char **argv) {
             case 'z': zero = 1; break;
             case 'u': remove_after = 1; break;
             case 'v': verbose = 1; break;
-            case 'f': break; /* force: there are no permission bits to bypass */
-            case 'n':
+            case 'f': force = 1; break;
+            case 'n': {
+                const char *v;
                 if (p[1]) {
-                    passes = atoi(p + 1);
+                    v = p + 1;
                     p += strlen(p) - 1;
                 } else if (i + 1 < argc) {
-                    passes = atoi(argv[++i]);
+                    v = argv[++i];
                 } else {
                     errf("shred: option requires an argument -- 'n'\n");
                     return 1;
                 }
+                char *end = NULL;
+                long n = strtol(v, &end, 10);
+                if (!end || *end || n < 0 || n > INT_MAX) {
+                    errf("shred: invalid number of passes: '%s'\n", v);
+                    return 1;
+                }
+                passes = (int)n;
                 break;
+            }
             default:
                 errf("shred: invalid option -- '%c'\n", *p);
                 return 1;
@@ -521,6 +530,16 @@ int applet_shred(int argc, char **argv) {
             status = 1;
             continue;
         }
+        if (!ws_file_writable(path)) {
+            if (!force) {
+                errf("shred: %s: cannot open for writing: Permission denied\n", path);
+                status = 1;
+                continue;
+            }
+            /* -f: 像 GNU shred 一样先让文件可写（目录/只读属性也一并绕过） */
+            unsigned bits = ws_mode_bits(path, NULL);
+            ws_mode_apply(path, bits | 0200u);
+        }
         wchar_t *w = path_to_win(path);
         if (!w) {
             errf("shred: %s: invalid path\n", path);
@@ -532,7 +551,7 @@ int applet_shred(int argc, char **argv) {
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         xfree(w);
         if (h == INVALID_HANDLE_VALUE) {
-            errf("shred: %s: cannot open for writing\n", path);
+            errf("shred: %s: cannot open for writing: %s\n", path, ws_strerror());
             status = 1;
             continue;
         }
@@ -552,8 +571,21 @@ int applet_shred(int argc, char **argv) {
             continue;
         }
         if (remove_after) {
+            if (!ws_dir_writable(path)) {
+                errf("shred: %s: cannot remove: Permission denied\n", path);
+                status = 1;
+                continue;
+            }
             wchar_t *wd = path_to_win(path);
-            if (!wd || !DeleteFileW(wd)) {
+            BOOL removed = wd ? DeleteFileW(wd) : FALSE;
+            if (wd && !removed) {
+                DWORD attr = GetFileAttributesW(wd);
+                if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY)) {
+                    SetFileAttributesW(wd, attr & ~FILE_ATTRIBUTE_READONLY);
+                    removed = DeleteFileW(wd);
+                }
+            }
+            if (!wd || !removed) {
                 errf("shred: %s: cannot remove\n", path);
                 status = 1;
             }
@@ -1074,6 +1106,10 @@ int applet_link(int argc, char **argv) {
         errf("usage: link TARGET LINK_NAME\n");
         return 1;
     }
+    if (!ws_dir_writable(argv[2])) {
+        errf("link: cannot create link '%s': Permission denied\n", argv[2]);
+        return 1;
+    }
     wchar_t *target = path_to_win(argv[1]);
     wchar_t *name = path_to_win(argv[2]);
     BOOL ok = CreateHardLinkW(name, target, NULL);
@@ -1096,16 +1132,20 @@ int applet_unlink(int argc, char **argv) {
         errf("usage: unlink FILE\n");
         return 1;
     }
+    if (ws_is_dir(argv[1])) {
+        errf("unlink: cannot unlink '%s': Is a directory\n", argv[1]);
+        return 1;
+    }
+    if (!ws_dir_writable(argv[1])) {
+        errf("unlink: cannot unlink '%s': Permission denied\n", argv[1]);
+        return 1;
+    }
     wchar_t *w = path_to_win(argv[1]);
     BOOL ok = DeleteFileW(w);
     if (!ok) {
         DWORD e = GetLastError();
-        if (e == ERROR_ACCESS_DENIED && ws_is_dir(argv[1]))
-            errf("unlink: cannot unlink '%s': Is a directory\n", argv[1]);
-        else {
-            ws_seterr_from_win32(e);
-            errf("unlink: cannot unlink '%s': %s\n", argv[1], ws_strerror());
-        }
+        ws_seterr_from_win32(e);
+        errf("unlink: cannot unlink '%s': %s\n", argv[1], ws_strerror());
     }
     xfree(w);
     return ok ? 0 : 1;

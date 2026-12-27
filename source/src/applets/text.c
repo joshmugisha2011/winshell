@@ -1880,6 +1880,12 @@ int applet_sed(int argc, char **argv) {
         status = sed_run_stream(cmds, ncmds, &src, quiet, &quit);
     } else {
         for (; i < argc; i++) {
+            /* -i 等价于在目标目录建临时文件再替换，目录不可写就应拒绝 */
+            if (!ws_dir_writable(argv[i])) {
+                errf("sed: can't write %s: Permission denied\n", argv[i]);
+                status = 2;
+                continue;
+            }
             wchar_t tmpdir[MAX_PATH + 1], tmpfile[MAX_PATH + 1];
             DWORD tn = GetTempPathW(MAX_PATH, tmpdir);
             if (!tn || !GetTempFileNameW(tmpdir, L"wse", 0, tmpfile)) {
@@ -1924,6 +1930,14 @@ int applet_sed(int argc, char **argv) {
             if (backup) {
                 char *bk = (char *)xmalloc(strlen(argv[i]) + strlen(backup) + 2);
                 sprintf(bk, backup[0] == '.' ? "%s%s" : "%s.%s", argv[i], backup);
+                if (!ws_file_readable(argv[i]) || !ws_dir_writable(bk)) {
+                    errf("sed: cannot backup %s: Permission denied\n", argv[i]);
+                    xfree(bk);
+                    CloseHandle(th);
+                    DeleteFileW(tmpfile);
+                    status = 2;
+                    continue;
+                }
                 wchar_t *w1 = path_to_win(argv[i]), *w2 = path_to_win(bk);
                 int backup_ok = CopyFileW(w1, w2, FALSE) != 0;
                 if (!backup_ok) {

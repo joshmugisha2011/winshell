@@ -2178,11 +2178,13 @@ static int file_test(const char *op, const char *path) {
     if (strcmp(op, "-L") == 0 || strcmp(op, "-h") == 0)
         return exists && (attr & FILE_ATTRIBUTE_REPARSE_POINT);
     if (strcmp(op, "-s") == 0) return exists && ws_file_size(path) > 0;
-    if (strcmp(op, "-r") == 0) return exists;
+    if (strcmp(op, "-r") == 0) {
+        /* 与 chmod/ls/stat 以及文件打开检查同源：chmod 000 后 -r 为假。 */
+        return exists && ws_file_readable(path);
+    }
     if (strcmp(op, "-w") == 0) {
-        if (!exists) return 0;
-        if (attr & FILE_ATTRIBUTE_READONLY) return 0;
-        return 1;
+        /* 文件与目录都按权限位判断；chmod 444 的目录不再被误判为可写。 */
+        return exists && ws_file_writable(path);
     }
     if (strcmp(op, "-x") == 0) {
         /* 与 chmod/ls/stat 以及外部命令启动检查共用同一套权限位：

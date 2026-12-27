@@ -394,9 +394,12 @@ int ws_session_forever(void) { return ws_session_available() && g_session_foreve
    user asked for Linux semantics, where being a normal shell means privileged
    work goes through sudo, not through whatever token the console happened to
    inherit. */
+static int g_self_system = -1;
+
 int ws_root_context(void) {
     if (g_root_context) return 1;
-    return process_runs_as_system(GetCurrentProcess());
+    if (g_self_system < 0) g_self_system = process_runs_as_system(GetCurrentProcess());
+    return g_self_system;
 }
 
 void ws_root_context_enter(void) { g_root_context = 1; }
