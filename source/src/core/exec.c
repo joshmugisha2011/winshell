@@ -538,7 +538,7 @@ static opened_files of_new(void) {
 
 static void of_take_handle(opened_files *of, ws_handle *wh) {
     if (!wh) return;
-    arcarr_push(of->opened, (hnd)wh);
+    arcarr_push_take(of->opened, (hnd)wh);
 }
 
 static void of_take(opened_files *of, HANDLE h) {
@@ -1967,7 +1967,7 @@ static int exec_command(shell *sh, cmd *c, HANDLE in, HANDLE outh, HANDLE errh) 
 }
 
 typedef struct {
-    wref *owner_shell; /* weak: the parent shell must not be kept alive by a job */
+    shell *child;      /* strong: snapshot cloned by the parent before spawn */
     pipeline *pl;      /* strong: the AST slice this job runs */
     cmdlist *owner;    /* strong: keeps the surrounding list alive until the end */
     ws_handle *in, *out, *err;
@@ -2069,17 +2069,14 @@ void ws_bg_abandoned(void) { bg_leave(); }
 static DWORD WINAPI bg_thread(LPVOID param) {
     bgctx *b = (bgctx *)param;
     int job_status = 0;
-    /* upgrade the weak parent ref: NULL means the shell is already gone, in
-       which case the job is simply dropped instead of touching freed state */
-    shell *parent = (shell *)arc_weak_lock(b->owner_shell);
-    if (parent) {
+    /* 快照已由父线程在 CreateThread 之前克隆好：工作线程只碰自己的 shell
+       副本，不再跨线程读父 shell 的变量表，也不需要在工作线程里升级弱引用。 */
+    shell *child = b->child;
+    if (child) {
         ioset io;
         io_bind(&io, wh_raw(b->in), wh_raw(b->out), wh_raw(b->err));
         ws_io = &io;
-        shell *child = shell_clone(parent);
         shell *saved_shell = g_shell;
-        arc_release(child->cancel);
-        child->cancel = arc_retain_as(arc_flag, b->cancel);
         g_shell = child;
         ws_set_current_job(b->job);
         job_status = exec_pipeline(child, b->pl);
@@ -2088,8 +2085,10 @@ static DWORD WINAPI bg_thread(LPVOID param) {
         io_free(&io);
         ws_io = NULL;
         g_shell = saved_shell;
+        /* 先清掉 bgctx 槽再释放，TerminateThread 回退路径才不会二次释放；
+           若恰好在两者之间被强杀，宁可在极端回退路径漏掉这份克隆也不双击。 */
+        b->child = NULL;
         shell_clone_free(child);
-        arc_release(parent);
     }
     /* Publish the real exit status before dropping our job reference: `wait`
        must be able to return it, and `jobs` must not report a failed command
@@ -2108,7 +2107,7 @@ static DWORD WINAPI bg_thread(LPVOID param) {
     }
     pipeline_free(b->pl);
     cmdlist_free(b->owner);
-    arc_weak_drop(b->owner_shell);
+    if (b->child) shell_clone_free(b->child);
     wh_release(b->in);
     wh_release(b->out);
     wh_release(b->err);
@@ -2137,7 +2136,7 @@ void ws_bg_abandon_job(job *j) {
     }
     pipeline_free(b->pl);
     cmdlist_free(b->owner);
-    arc_weak_drop(b->owner_shell);
+    if (b->child) shell_clone_free(b->child);
     wh_release(b->in);
     wh_release(b->out);
     wh_release(b->err);
@@ -2155,13 +2154,18 @@ int exec_cmdlist(shell *sh, cmdlist *l) {
             if (ws_io) io_flush(ws_io);
             cmdlist_retain(l);
             bgctx *b = XNEW(bgctx);
-            b->owner_shell = arc_weak((hnd)sh);
             b->pl = arc_retain_as(pipeline, a->pl);
             b->owner = l;
             b->in = wh_own(dup_any(ws_io->in));
             b->out = wh_own(dup_any(ws_io->outh));
             b->err = wh_own(dup_any(ws_io->errh));
             b->cancel = aflag_new(0);
+            /* 在父线程里完成 shell 状态克隆，工作线程启动后只接触这份副本；
+               这样父 shell 继续执行下一条命令时不会与后台线程并发读写同一
+               变量表/函数表。 */
+            b->child = shell_clone(sh);
+            arc_release(b->child->cancel);
+            b->child->cancel = arc_retain_as(arc_flag, b->cancel);
             /* The job record is created first so the thread can publish its
                status even if it finishes before CreateThread() returns. */
             job *j = job_add(sh, 0, NULL, "background job");
@@ -2183,7 +2187,7 @@ int exec_cmdlist(shell *sh, cmdlist *l) {
                 job_unlink(sh, j);
                 pipeline_free(b->pl);
                 cmdlist_free(l);
-                arc_weak_drop(b->owner_shell);
+                shell_clone_free(b->child);
                 wh_release(b->in);
                 wh_release(b->out);
                 wh_release(b->err);

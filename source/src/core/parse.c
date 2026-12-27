@@ -160,7 +160,7 @@ static cmdlist *wrap_single(cmd *c) {
     cmdlist *l = cmdlist_new();
     andor *a = andor_new();
     pipeline *pl = pipeline_new();
-    arcarr_push(pl->cmds, (hnd)c);
+    arcarr_push_take(pl->cmds, (hnd)c);
     a->pl = pl;
     l->first = a;
     return l;
@@ -388,7 +388,7 @@ static pipeline *parse_pipeline(token **p, char **err) {
     cmd *first = parse_compound(p, err);
     if (!first) first = parse_command(p, err);
     if (!first) first = cmd_new();
-    arcarr_push(pl->cmds, (hnd)first);
+    arcarr_push_take(pl->cmds, (hnd)first);
     if (negate) first->negate = 1;
     while (*p && (*p)->type == T_PIPE) {
         *p = (*p)->next;
@@ -398,7 +398,7 @@ static pipeline *parse_pipeline(token **p, char **err) {
         }
         cmd *c = parse_compound(p, err);
         if (!c) c = parse_command(p, err);
-        arcarr_push(pl->cmds, (hnd)(c ? c : cmd_new()));
+        arcarr_push_take(pl->cmds, (hnd)(c ? c : cmd_new()));
     }
     return pl;
 }

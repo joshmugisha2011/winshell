@@ -8,6 +8,18 @@
  *   - 对象的出边通过 scan 钩子声明，收集器据此找环；析构函数只释放
  *     非 ARC 资源，子对象由运行时释放。
  *
+ * 线程模型与边界
+ *   - 运行时对 retain/release/weak/collect 等生命周期操作线程安全：所有
+ *     strong/weak 计数、对象状态迁移、注册表、墓碑与弱链表都在同一把递归
+ *     临界区内读写，不混用锁外原子操作。
+ *   - 对象 payload 不自动加锁：共享对象发布后不得被并发写，除非调用方自己
+ *     同步。不可变 AST 可跨线程共享；shell 状态必须在创建线程之前克隆。
+ *   - 句柄是裸指针。最后一次 release 之后不得再触碰该句柄（悬垂句柄属调用方
+ *     UB）；墓碑表仅是最近的死亡地址诊断环，不是句柄表/代际 ID，也不保证
+ *     捕获所有旧句柄。
+ *   - 分配失败沿用受管分配器契约：溢出/OOM 打印错误并 ExitProcess(127)；
+ *     所有分配函数不返回 NULL。
+ *
  * 这些规则是内存安全的基础：违反它们不会立刻崩溃，但会在压力下变成
  * UAF 或泄漏，因此新增对象类型时必须同时提供 dtor 与 scan。
  * ==========================================================================*/
@@ -133,7 +145,11 @@ void astr_set_steal(arc_str **slot, char *owned);
 void astr_append(arc_str **slot, const char *s, size_t n);
 
 arc_array *arcarr_new(void);
-void arcarr_push(arc_array *v, hnd item); /* adopts one strong reference */
+/* 转移所有权：接管 item 已有的那一个强引用；push 后调用方不得再 release。 */
+void arcarr_push_take(arc_array *v, hnd item);
+/* 共享入列：内部先 retain 一份，调用方保留自己的强引用。 */
+void arcarr_push_retain(arc_array *v, hnd item);
+/* 清空数组；先摘下存储再逐个 release，允许数组包含自身。 */
 void arcarr_clear(arc_array *v);
 size_t arcarr_count(const arc_array *v);
 hnd arcarr_get(const arc_array *v, size_t i); /* borrowed view */
@@ -158,8 +174,9 @@ void arc_weak_drop(wref *w); /* always safe, also after the target died */
 int arc_weak_alive(wref *w);
 
 /* --- cycle collection ---------------------------------------------------- */
-/* Requires a quiescent graph (no other thread is mutating it): call between
-   commands, after background jobs have been waited for, and at shutdown. */
+/* 收集期间运行时持有全局 ARC 锁，阻止其他线程并发执行 retain/release/weak
+   操作；但调用方仍必须保证对象 payload 图静止（没有线程在锁外改写字段），
+   且后台作业已经结束。只在静止点（如退出前等待后台线程后）调用。 */
 size_t arc_collect(void);
 
 /* --- diagnostics --------------------------------------------------------- */

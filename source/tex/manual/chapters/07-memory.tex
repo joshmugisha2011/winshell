@@ -47,17 +47,18 @@ shell 是长期驻留、频繁分配的程序：一行命令会生成 token 链�
 
 \begin{itemize}
   \item \term{对象地址就是句柄}。受管结构把 \code{arc\_hdr} 放在第一个成员，\code{obj->field} 的写法一行都不用改，句柄与对象同址。这避免了“句柄是另一张表里的 id”带来的查表成本与失配风险。
-  \item \term{统一的基础类型}。除 AST、token、word、重定向、cmd、pipeline、andor、case 项、cmdlist、job 与 shell 之外，运行时对象也全部受管：\code{var}、\code{var\_saved}、\code{shell\_func} 是 ARC 对象，AST 与变量表里的字符串统一为 \code{arc\_str}（\code{astr\_new}/\code{astr\_set}/\code{astr\_append}/\code{astr\_steal}），位置参数与历史记录为存放 \code{arc\_str} 的 \code{arc\_array}（\code{arcarr\_push} 转移引用、\code{arcarr\_get} 借用、\code{arcarr\_take} 取回），取消标志与后台句柄分别走 \code{arc\_flag}（\code{Interlocked*} 原子操作）与 \code{ws\_handle}（\code{wh\_own}/\code{wh\_retain}/\code{wh\_raw}）。代码里不再手写 \code{xstrdup}/\code{xfree}/\code{CloseHandle} 来管理这些拥有型指针。进程替换节点 \code{procsub} 也走 ARC（\code{ARC\_T\_PROCSUB}）：它持有克隆 shell、取消标志、命名管道路径与命令文本等强引用，工作线程另持节点强引用，shell 的作用域链通过 \code{procsub\_scan} 报告 \code{next}/\code{child}/\code{cancel}/\code{path}/\code{cmdtext} 出边，清理时先等线程退出再释放链节点。
-  \item \term{两条钩子划分所有权}。\code{dtor} 释放不参与对象图的资源（变量表、函数表、帧数组以及直接持有的叶子句柄），\code{scan} 报告需要递归释放的出边（兄弟链、子表达式、作业链、数组元素）；两者不重叠，所以不会重复释放，也不会漏。\code{astr\_set} 先构造新串再释放旧串，\code{x=\$x} 与被 \code{realloc} 移动的缓冲区（\code{astr\_append} 记录偏移）都是安全的。
+  \item \term{统一的基础类型}。除 AST、token、word、重定向、cmd、pipeline、andor、case 项、cmdlist、job 与 shell 之外，运行时对象也全部受管：\code{var}、\code{var\_saved}、\code{shell\_func} 是 ARC 对象，AST 与变量表里的字符串统一为 \code{arc\_str}（\code{astr\_new}/\code{astr\_set}/\code{astr\_append}/\code{astr\_steal}），位置参数与历史记录为存放 \code{arc\_str} 的 \code{arc\_array}（\code{arcarr\_push\_take} 转移引用、\code{arcarr\_push\_retain} 共享入列、\code{arcarr\_get} 借用、\code{arcarr\_take} 取回），取消标志与后台句柄分别走 \code{arc\_flag}（\code{Interlocked*} 原子操作）与 \code{ws\_handle}（\code{wh\_own}/\code{wh\_retain}/\code{wh\_raw}）。代码里不再手写 \code{xstrdup}/\code{xfree}/\code{CloseHandle} 来管理这些拥有型指针。进程替换节点 \code{procsub} 也走 ARC（\code{ARC\_T\_PROCSUB}）：它持有克隆 shell、取消标志、命名管道路径与命令文本等强引用，工作线程另持节点强引用，shell 的作用域链通过 \code{procsub\_scan} 报告 \code{next}/\code{child}/\code{cancel}/\code{path}/\code{cmdtext} 出边，清理时先等线程退出再释放链节点。
+  \item \term{统一计数的锁内访问}。ARC 运行时按多线程环境设计：强/弱计数、对象状态迁移、活动对象注册表、墓碑表和弱引用链表全部由同一把递归临界区保护，\code{retain}/\code{release}/\code{weak}/\code{collect} 内部不再混用锁外原子操作与锁内普通读写。对象 payload 本身不自动加锁：共享对象发布后不再并发写，不可变 AST 可跨管道段线程共享；后台作业的 shell 快照在父线程创建线程之前克隆，工作线程只拿到自己的副本。
+  \item \term{两条钩子划分所有权}。\code{dtor} 释放不参与对象图的资源（变量表、函数表、帧数组以及直接持有的叶子句柄），\code{scan} 报告需要递归释放的出边（兄弟链、子表达式、作业链、数组元素）；两者不重叠，所以不会重复释放，也不会漏。\code{astr\_set} 先构造新串再释放旧串；\code{astr\_append} 记录自引用偏移、检查长度溢出，并用 \code{memmove} 处理目标与源可能重叠的情形；\code{arcarr\_clear} 先摘下 \code{items}/计数再逐个 \code{release}，数组包含自身时也不会在循环里踩到已释放的存储；数组扩容、字符串扩容和内部待析构向量扩容都做乘法/加法溢出检查。
   \item \term{显式栈遍历}。释放一棵 5 万节点的兄弟链时用自建栈而不是递归，不会撑爆 C 栈（默认 1 MB，递归几千层就没了）。
   \item \term{可观测}。\code{WS\_ARC=1} 或任意检测档位下，退出时打印一行：\code{arc: N live, N new, N freed, N bad, N cyclic}。开发期以 \code{live=0, bad=0} 作为每次压力运行的验收条件；发行版默认不打印，避免正常使用时刷屏。
 \end{itemize}
 
 \section{反 UAF 的三道闸}
 
-1. \term{弱引用锁}。\code{arc\_weak\_lock(wref)} 在锁内检查目标是否仍存活：存活则返回一个新的强句柄，否则返回 \code{NULL}。调用方拿到 \code{NULL} 就走“对象已经没了”的分支，而不是继续用一个可能已经失效的指针。后台线程启动时正是这么做的：先把 \code{job->owner}（弱引用）升级成强句柄，失败就直接放弃这个作业。
+1. \term{弱引用锁}。\code{arc\_weak\_lock(wref)} 在锁内检查目标是否仍存活并同时增加强计数：存活则返回一个新的强句柄，否则返回 \code{NULL}。计数归零的 \code{release} 也在同一把锁内完成，并在归零瞬间断开所有弱引用，因此不会出现“检查通过后计数被减到 0、又被提升加回 1”的复活窗口，\code{arc\_weak\_alive} 与 \code{arc\_weak\_lock} 的判定也保持一致。后台作业的 shell 快照在父线程创建线程之前克隆，工作线程只碰自己的副本；\code{job->owner} 仍是弱引用，用于作业归属查询，升级失败即视为宿主 shell 已消失。
 
-2. \term{墓碑表}。被释放的地址记进墓碑，重复的 \code{retain}/\code{release} 按地址识别并计入 \code{bad}，全程不读那块内存。因此“双重释放”不会破坏堆，只会被计数；ARC 自检会故意做几次坏操作，确认这些路径确实能被识别。
+2. \term{墓碑表}。被释放的地址记入固定容量的最近死亡诊断环；命中时按地址拒绝重复 \code{retain}/\code{release} 并计入 \code{bad}。它只是 best-effort 诊断：容量有限会淘汰旧地址，地址被 \code{arc\_new} 复用时也会清掉旧墓碑，无法区分“旧句柄”和“同地址的新对象”。句柄是裸指针，调用方在最后一次 \code{release} 之后不得再触碰该句柄（悬垂裸句柄属于调用方未定义行为）；要获得永久可检测的代际安全，需要把公开接口改成句柄表/代际 ID，而当前设计选择保持 \code{obj->field} 的同址布局。
 
 3. \term{毒化与守卫页}。即使逻辑上有漏网的悬垂访问，检测档位 2 让它读到 \code{0xdd}，档位 3 让它当场触发访问违例，而不是安静地改坏别人的数据。
 
@@ -96,11 +97,11 @@ shell 是长期驻留、频繁分配的程序：一行命令会生成 token 链�
   \item 先把这些垃圾指向活对象的边按正常计数递减（否则会误杀被环引用的活对象），再统一销毁。
 \end{enumerate}
 
-它只在静止点调用（启动前、退出时），因为遍历要求没有其他线程在改图。自检里有两个专门用例：两节点环被回收且弱引用被置空；环垃圾持有一个活对象时，活对象不能被误杀。200 轮造环回收后零残留。
+它只在静止点调用（启动前、退出时），因为遍历要求没有其他线程在改图。运行时在收集全程持有全局 ARC 锁，并发的 \code{retain}/\code{release}/\code{weak} 会被阻塞到收集结束，但对象 payload 的字段写入不在该锁保护范围内，因此调用方仍须保证后台作业已结束、没有线程在直接改写对象图。自检里有两个专门用例：两节点环被回收且弱引用被置空；环垃圾持有一个活对象时，活对象不能被误杀。200 轮造环回收后零残留。
 
 \section{自检与静态检查}
 
-ARC 自检覆盖这些性质：retain/release 配对、弱引用在对象存活期内有效、对象死亡后 \code{arc\_weak\_lock} 返回 \code{NULL}、重复释放被识别且不破坏堆、长兄弟链不爆 C 栈、两节点环被回收、环垃圾持有活对象时不误杀、多轮造环回收零残留。这些检查在开发期运行，不再随发行包分发；发布前最后一轮的三档内存回归为 \code{live=0, bad=0}。
+ARC 自检覆盖这些性质：retain/release 配对、弱引用在对象存活期内有效、对象死亡后 \code{arc\_weak\_lock} 返回 \code{NULL}、弱引用提升与最终释放的并发压力（4 线程反复提升同一弱引用，最终释放后全部返回 \code{NULL} 且无坏释放）、自环数组 \code{arcarr\_clear} 不触发 UAF、自引用字符串追加与扩容溢出保护、共享入列 \code{arcarr\_push\_retain}、长兄弟链不爆 C 栈、两节点环被回收、环垃圾持有活对象时不误杀、多轮造环回收零残留。这些检查在开发期运行，不再随发行包分发；发布前最后一轮的三档内存回归为 \code{live=0, bad=0}。
 
 守护进程另有 \code{winshelld --selftest}，覆盖引号、帧格式、会话令牌、常量时间比较、账户白名单与组白名单六项，发布前 6/6 通过。
 

@@ -128,7 +128,7 @@ bash 里 \code{printf hi | read v} 之后 \code{\$v} 是空的，因为管道的
 
 \section{进程与作业模型}
 
-外部命令用 \code{CreateProcessW} 启动，命令行按 Windows 规则重新加引号（\file{exec.c} 里单独一段处理，避免参数里的空格被拆坏）。后台作业（\code{cmd \&}）仍然跑在同进程的工作线程里，但拥有真实的作业控制能力：每个后台作业创建一个 Windows 作业对象（Job Object），工作线程和管道分段线程通过 \code{job->threads} 登记独立句柄，后台线程执行 \code{CreateProcessW} 时先以挂起方式创建、加入该作业对象，再恢复运行。\code{kill -STOP}/\code{-TSTP} 先冻结作业对象中的整棵子进程树，再逐个 \code{SuspendThread} 工作线程与分段线程；\code{kill -CONT}、\code{bg} 与 \code{fg} 则反向解冻并恢复，\code{jobs} 如实显示 \code{Running}/\code{Stopped}/\code{Done}。终止类信号先取消并终止作业对象里的外部子进程，再唤醒所有线程协作退出，必要时才退回 \code{TerminateThread}。作业对象与管道线程句柄都由 \code{ws\_handle}（ARC）持有，作业销毁时自动关闭，不留下裸句柄泄漏。
+外部命令用 \code{CreateProcessW} 启动，命令行按 Windows 规则重新加引号（\file{exec.c} 里单独一段处理，避免参数里的空格被拆坏）。后台作业（\code{cmd \&}）仍然跑在同进程的工作线程里，但拥有真实的作业控制能力：每个后台作业创建一个 Windows 作业对象（Job Object），工作线程和管道分段线程通过 \code{job->threads} 登记独立句柄，后台线程执行 \code{CreateProcessW} 时先以挂起方式创建、加入该作业对象，再恢复运行。作业的 shell 状态快照由父线程在创建线程之前克隆，工作线程只接触自己的 shell 副本；ARC 运行时因此按多线程环境用同一把递归临界区保护全部计数、弱引用链表、注册表与墓碑。\code{kill -STOP}/\code{-TSTP} 先冻结作业对象中的整棵子进程树，再逐个 \code{SuspendThread} 工作线程与分段线程；\code{kill -CONT}、\code{bg} 与 \code{fg} 则反向解冻并恢复，\code{jobs} 如实显示 \code{Running}/\code{Stopped}/\code{Done}。终止类信号先取消并终止作业对象里的外部子进程，再唤醒所有线程协作退出，必要时才退回 \code{TerminateThread}。作业对象与管道线程句柄都由 \code{ws\_handle}（ARC）持有，作业销毁时自动关闭，不留下裸句柄泄漏。
 
 所有进程与管道句柄都通过 \file{handle.c} 的受管句柄持有：谁打开谁释放，异常路径上由 ARC 的析构钩子统一关闭，因此不存在“错误分支忘了 \code{CloseHandle}”这一类泄漏。
 

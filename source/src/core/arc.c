@@ -1,31 +1,32 @@
 /* ============================================================================
  * arc.c — 引用计数运行时（ARC）：强引用、弱引用、环收集
  *
- * 设计
- *   - 每个受管对象把 arc_hdr 放在结构体第一个成员，因此“对象指针”和
- *     “头指针”是同一个地址，业务代码仍然写 obj->field，生命周期交给运行时。
- *   - strong 计数归零即析构；析构函数只释放非 ARC 资源（字符串、句柄），
- *     子对象由运行时按 scan 钩子递归释放，避免“父先死、子悬垂”。
- *   - weak 不增加强计数；arc_weak_lock 要么返回一个新的强句柄，要么返回
- *     NULL，绝不返回可能已释放的裸指针——这是弱引用能防 UAF 的全部理由。
- *
- * 易错点
- *   - retain/release 必须成对，且 release 的次数要与 retain 完全一致；
- *     多释放会被识别成 bad release 并忽略，不会破坏堆，但仍属逻辑错误。
- *   - 对象标记 DYING 之后不再接受 retain；销毁中的对象计数不允许被减成负数。
- *   - 环收集要求对象图静止：只能在两条命令之间、后台作业归零后调用，
- *     绝不能在别的线程还在改图时扫描。
- *
- * 相关文档：《技术说明书》第 7 章；《工程手册》第 5 章内存矩阵。
+ * 线程模型（必须与实现保持一致）
+ *   - ARC 运行时是“多线程安全”的：g_arc_cs 保护注册表、墓碑、strong/weak
+ *     计数、magic/flags 状态迁移、弱引用链表以及所有全局诊断计数。retain、
+ *     release、weak、weak_lock、weak_alive、weak_drop、collect 全部在这把
+ *     递归临界区内读写计数；运行时内部不再混用 Interlocked 与普通读写。
+ *   - 对象图（payload）本身不由 ARC 自动加锁：调用方必须保证共享对象在发布
+ *     后不再被并发写，或者由调用方自己的锁保护。不可变 AST 可以跨管道段线程
+ *     与后台作业共享；shell 状态在创建线程前由父线程克隆，线程只拿到自己的
+ *     副本，避免父子线程同时读写同一变量表。
+ *   - arc_collect() 在整个扫描/回收期间持有 g_arc_cs，因此并发的 ARC 生命周期
+ *     操作会被阻塞到收集结束；但调用方仍必须保证没有线程在临界区之外直接
+ *     改写对象 payload（例如正在执行的命令修改变量表），并且后台作业已静止。
+ *     目前唯一调用点在退出时等待全部后台线程之后。
+ *   - 句柄是裸指针：调用方在最后一次 release 之后不得再触碰该句柄，这是 API
+ *     契约；墓碑表只是最近死亡地址的诊断环，不是句柄表/代际 ID，不能把
+ *     “悬垂裸句柄”变成受支持用法。
  * ==========================================================================*/
 #include "arc.h"
 #include "ws.h"
 #include <string.h>
 
-/* One recursive lock protects the registry, the tombstones and the counters.
- * A critical section is used instead of an SRW lock because the hot paths nest:
- * arc_weak_lock checks the tombstone while holding the lock, and a bad release
- * is reported from inside another locked section. */
+/* One recursive lock protects every piece of ARC metadata: registry, tombstones,
+ * strong/weak counters, magic/flags transitions, weak lists and diagnostics.
+ * Every lifetime operation takes it, so no counter is ever read or written
+ * outside the lock. CRITICAL_SECTION is recursive because dec_ref/destroy_one
+ * callbacks may release children while the collector already holds the lock. */
 static CRITICAL_SECTION g_arc_cs;
 static INIT_ONCE g_arc_once = INIT_ONCE_STATIC_INIT;
 
@@ -49,7 +50,7 @@ static size_t g_new_count;
 static size_t g_free_count;
 static size_t g_bad_release;
 static size_t g_cycle_count;
-static int g_collecting;
+static int g_collecting; /* protected by g_arc_cs */
 
 static const char *const g_type_names[ARC_T_COUNT] = {
     "none", "shell", "job",    "cmdlist", "andor", "pipeline", "cmd",
@@ -61,11 +62,38 @@ const char *arc_type_name(uint16_t type) {
     return type < ARC_T_COUNT ? g_type_names[type] : "?";
 }
 
+/* 分配失败策略与受管分配器保持一致：ws_malloc/ws_realloc 不返回 NULL，溢出或
+ * OOM 直接 ExitProcess(127)。ARC 在进入分配器前先做乘法/加法溢出检查，避免
+ * 先回绕成小尺寸再踩穿堆；若未来需要可恢复的 OOM，必须整体改成返回 NULL
+ * 的分配契约，而不是只让某几个 ARC 调用假装能返回 NULL。 */
+static void arc_fatal_overflow(const char *what) {
+    fprintf(stderr, "winshell: ARC %s size overflow\n", what);
+    ExitProcess(127);
+}
+
+static size_t grow_cap(size_t cap, size_t need, size_t elem, size_t initial,
+                       const char *what) {
+    if (elem != 0 && need > SIZE_MAX / elem) arc_fatal_overflow(what);
+    size_t out = cap ? cap : initial;
+    while (out < need) {
+        if (out > SIZE_MAX / 2) {
+            out = need;
+            break;
+        }
+        out *= 2;
+    }
+    if (elem != 0 && out > SIZE_MAX / elem) arc_fatal_overflow(what);
+    return out;
+}
+
 /* ------------------------------------------------------------- tombstones */
-/* Recently freed headers stay remembered here so a stale handle is rejected by
-   address alone. The table is fixed size and never allocates; when a bucket
-   overflows the oldest entry is forgotten, which only weakens detection, never
-   correctness. */
+/* 最近死亡地址的诊断环。句柄就是对象地址，因此真正的安全边界是调用方契约：
+ * 最后一次 release 之后不得再使用该句柄。固定表溢出后旧地址会被遗忘，且
+ * arc_new 复用地址时会清掉墓碑（地址复用后旧句柄本来就会与新对象混淆）。
+ * 所以这里只做 best-effort 双释放诊断，绝不能被当作“裸句柄不会 UAF”的保证；
+ * 要让旧句柄永远可检测，需要把公开接口改成句柄表/代际 ID，那会改变所有
+ * obj->field 的访问方式，不属于当前裸指针 ARC 的设计范围。
+ */
 #define ARC_GRAVE_BUCKETS 512u
 #define ARC_GRAVE_PER_BUCKET 16u
 
@@ -76,77 +104,58 @@ static unsigned grave_bucket(const void *p) {
     return (unsigned)(((uintptr_t)p >> 4) % ARC_GRAVE_BUCKETS);
 }
 
-static int grave_has(const void *p) {
+/* caller holds g_arc_cs */
+static int grave_has_locked(const void *p) {
     unsigned b = grave_bucket(p);
-    int found = 0;
-    arc_lock();
     for (unsigned i = 0; i < ARC_GRAVE_PER_BUCKET; i++)
-        if (g_grave[b][i] == (arc_hdr *)p) {
-            found = 1;
-            break;
-        }
-    arc_unlock();
-    return found;
+        if (g_grave[b][i] == (arc_hdr *)p) return 1;
+    return 0;
 }
 
-static void grave_add(arc_hdr *h) {
+/* caller holds g_arc_cs */
+static void grave_add_locked(arc_hdr *h) {
     unsigned b = grave_bucket(h);
-    arc_lock();
     g_grave[b][g_grave_pos[b]++ % ARC_GRAVE_PER_BUCKET] = h;
-    arc_unlock();
 }
 
-/* An address that gets handed out again is alive once more, so its tombstone
-   must go: otherwise a fresh object at a recycled address would be mistaken
-   for a dead handle (address reuse would turn the guard into a false positive). */
-static void grave_recycle(arc_hdr *h) {
+/* caller holds g_arc_cs; a recycled address is alive again, so drop its old
+   diagnostic tombstone rather than mistaking the fresh object for a dead one. */
+static void grave_recycle_locked(arc_hdr *h) {
     unsigned b = grave_bucket(h);
-    arc_lock();
     for (unsigned i = 0; i < ARC_GRAVE_PER_BUCKET; i++)
         if (g_grave[b][i] == h) g_grave[b][i] = NULL;
-    arc_unlock();
 }
 
-/* ------------------------------------------------------------------ registry */
-
-static void registry_add(arc_hdr *h) {
-    arc_lock();
+/* ---------------------------------------------------------------- registry */
+/* caller holds g_arc_cs */
+static void registry_add_locked(arc_hdr *h) {
     h->prev = NULL;
     h->next = g_live;
     if (g_live) g_live->prev = h;
     g_live = h;
     g_live_count++;
-    arc_unlock();
 }
 
-/* 从活动表摘除。表是带 prev/next 的双向链表，删除是 O(1)；表内顺序不稳定，
- * 报告顺序不代表创建顺序。
- */
-static void registry_del(arc_hdr *h) {
-    arc_lock();
+/* caller holds g_arc_cs */
+static void registry_del_locked(arc_hdr *h) {
     if (h->prev) h->prev->next = h->next;
     else if (g_live == h) g_live = h->next;
     if (h->next) h->next->prev = h->prev;
     h->prev = h->next = NULL;
     if (g_live_count) g_live_count--;
-    arc_unlock();
 }
 
 /* 分配一个受管对象：头部 + payload 一次分配，返回头指针（也就是对象指针）。
  * 计数从 1 开始，调用方拿到即拥有一个强引用；注册进全局表以便泄漏报告，
  * 并记录创建位置（file:line）——泄漏时能直接指到 new 的那一行。
- * payload 为 0 也允许，用于纯标记对象。
- */
-
+ * payload 为 0 也允许，用于纯标记对象。 */
 hnd arc_new(size_t payload, arc_type type, const char *file, int line) {
     /* sizeof(arc_hdr) + payload 不能回绕：否则 ws_malloc 只拿到一个小块，
        后面的 memset 却按回绕前的长度写，直接踩穿堆。 */
-    if (payload > (size_t)-1 - sizeof(arc_hdr)) {
-        fputs("winshell: ARC payload size overflow\n", stderr);
-        ExitProcess(127);
-    }
+    if (payload > SIZE_MAX - sizeof(arc_hdr)) arc_fatal_overflow("payload");
     arc_hdr *h = (arc_hdr *)ws_malloc(sizeof(arc_hdr) + payload, file, line);
-    grave_recycle(h);
+    arc_lock();
+    grave_recycle_locked(h);
     memset(h, 0, sizeof(arc_hdr) + payload);
     h->magic = ARC_MAGIC_LIVE;
     h->strong = 1;
@@ -154,8 +163,7 @@ hnd arc_new(size_t payload, arc_type type, const char *file, int line) {
     h->payload = payload;
     h->file = file;
     h->line = line;
-    registry_add(h);
-    arc_lock();
+    registry_add_locked(h);
     g_new_count++;
     arc_unlock();
     return h;
@@ -167,7 +175,8 @@ hnd arc_new(size_t payload, arc_type type, const char *file, int line) {
 void arc_hooks(hnd h, arc_dtor_fn dtor, arc_scan_fn scan) {
     if (!h) return;
     arc_lock();
-    if (!grave_has(h) && h->magic == ARC_MAGIC_LIVE && !(h->flags & ARC_F_DYING)) {
+    if (!grave_has_locked(h) && h->magic == ARC_MAGIC_LIVE &&
+        !(h->flags & ARC_F_DYING)) {
         h->dtor = dtor;
         h->scan = scan;
     }
@@ -185,6 +194,7 @@ static void astr_dtor(hnd self) {
 
 arc_str *astr_new_n(const char *text, size_t n) {
     if (!text) return NULL;
+    if (n == SIZE_MAX) arc_fatal_overflow("string");
     arc_str *s = arc_new_obj(arc_str, ARC_T_STR);
     arc_hooks((hnd)s, astr_dtor, NULL);
     s->data = (char *)xmalloc(n + 1);
@@ -252,16 +262,20 @@ void astr_append(arc_str **slot, const char *s, size_t n) {
     if (n == 0) return;
     /* s 可能指向正在被 realloc 的旧缓冲区：先记下偏移，扩容后修正。 */
     size_t off = (size_t)-1;
-    if (a->data && s >= a->data && s <= a->data + a->len) off = (size_t)(s - a->data);
+    uintptr_t base = (uintptr_t)a->data;
+    uintptr_t addr = (uintptr_t)s;
+    if (a->data && addr >= base && addr <= base + a->len)
+        off = (size_t)(addr - base);
+    if (n > SIZE_MAX - a->len - 1) arc_fatal_overflow("string append");
     size_t need = a->len + n + 1;
     if (need > a->cap) {
-        size_t cap = a->cap ? a->cap : 16;
-        while (cap < need) cap *= 2;
+        size_t cap = grow_cap(a->cap, need, 1, 16, "string append");
         a->data = (char *)xrealloc(a->data, cap);
         a->cap = cap;
     }
     if (off != (size_t)-1) s = a->data + off;
-    memcpy(a->data + a->len, s, n);
+    /* s 可以指向 a->data 内部，目标区域与源区域可能重叠，必须用 memmove。 */
+    memmove(a->data + a->len, s, n);
     a->len += n;
     a->data[a->len] = 0;
 }
@@ -285,21 +299,36 @@ arc_array *arcarr_new(void) {
     return a;
 }
 
-void arcarr_push(arc_array *v, hnd item) {
+/* 转移所有权：数组接管 item 已有的那一个强引用，调用方之后不得再 release。 */
+void arcarr_push_take(arc_array *v, hnd item) {
     if (!v || !item) return;
     if (v->count == v->cap) {
-        size_t cap = v->cap ? v->cap * 2 : 4;
+        if (v->count == SIZE_MAX) arc_fatal_overflow("array");
+        size_t cap = grow_cap(v->cap, v->count + 1, sizeof(*v->items), 4, "array");
         v->items = (hnd *)xrealloc(v->items, cap * sizeof(*v->items));
         v->cap = cap;
     }
     v->items[v->count++] = item;
 }
 
+/* 共享入列：数组自己 retain 一份，调用方保留原强引用（可继续使用/释放）。 */
+void arcarr_push_retain(arc_array *v, hnd item) {
+    if (!v || !item) return;
+    hnd kept = arc_retain_(item, __FILE__, __LINE__);
+    if (kept) arcarr_push_take(v, kept);
+}
+
 void arcarr_clear(arc_array *v) {
     if (!v) return;
-    for (size_t i = 0; i < v->count; i++)
-        if (v->items[i]) arc_release(v->items[i]);
-    v->count = 0;
+    /* 先摘下存储并清零 count：若数组含自环，release 可能立刻销毁 v 并触发
+       arcarr_dtor；如果循环继续读 v->count / v->items 就是 UAF。 */
+    hnd *items = v->items;
+    size_t count = v->count;
+    v->items = NULL;
+    v->count = v->cap = 0;
+    for (size_t i = 0; i < count; i++)
+        if (items[i]) arc_release(items[i]);
+    if (items) xfree(items);
 }
 
 size_t arcarr_count(const arc_array *v) { return v ? v->count : 0; }
@@ -320,7 +349,7 @@ arc_array *astrvec_new(void) { return arcarr_new(); }
 void astrvec_clear(arc_array *v) { arcarr_clear(v); }
 void astrvec_push(arc_array *v, const char *s) {
     if (!v) return;
-    arcarr_push(v, (hnd)astr_new(s ? s : ""));
+    arcarr_push_take(v, (hnd)astr_new(s ? s : ""));
 }
 
 void astrvec_push_steal(arc_array *v, char *owned) {
@@ -329,7 +358,7 @@ void astrvec_push_steal(arc_array *v, char *owned) {
         return;
     }
     arc_str *s = astr_steal(owned);
-    arcarr_push(v, (hnd)(s ? s : astr_new("")));
+    arcarr_push_take(v, (hnd)(s ? s : astr_new("")));
 }
 
 const char *astrvec_get(const arc_array *v, size_t i) {
@@ -372,17 +401,33 @@ struct arc_weak {
     int alive;
 };
 
-/* 为一个对象建立弱引用。弱引用登记在对象的弱链表里，对象销毁时统一
- * 置空，因此 weak_lock 永远不会返回已释放的指针。
+/* caller holds g_arc_cs: the object is going away, every weak ref stops
+   pointing at it immediately (so weak_alive turns false at strong==0 too) */
+static void detach_weaks_locked(arc_hdr *h) {
+    for (wref *w = h->weaks; w; w = w->next) {
+        w->target = NULL;
+        w->alive = 0;
+    }
+    h->weaks = NULL;
+    h->weak = 0;
+}
+
+/* 为一个对象建立弱引用。弱引用登记在对象的弱链表里，对象销毁（或强计数
+ * 归零进入待析构队列）时统一置空，因此 weak_lock 永远不会返回已释放的指针。
  */
 wref *arc_weak(hnd h) {
     if (!h) return NULL;
     arc_lock();
-    if (grave_has(h) || h->magic != ARC_MAGIC_LIVE || (h->flags & ARC_F_DYING)) {
+    if (grave_has_locked(h) || h->magic != ARC_MAGIC_LIVE ||
+        (h->flags & ARC_F_DYING) || h->strong <= 0) {
         arc_unlock();
         return NULL;
     }
     wref *w = (wref *)ws_calloc(1, sizeof(*w), __FILE__, __LINE__);
+    if (!w) { /* ws_calloc is fatal on failure; defensive for custom allocators */
+        arc_unlock();
+        return NULL;
+    }
     w->target = h;
     w->alive = 1;
     w->next = h->weaks;
@@ -393,67 +438,59 @@ wref *arc_weak(hnd h) {
 }
 
 /* 尝试把弱引用提升为强引用：对象仍存活则计数加一并返回句柄，否则返回
- * NULL。整个检查与加计数在同一把锁内完成，避免“检查后被释放”的竞态。
+ * NULL。检查与加计数都在 g_arc_cs 内完成；dec_ref 的减计数同样在这把锁内，
+ * 因此不会出现“检查通过后 strong 被减到 0、再被加回 1”的复活窗口。
  */
 hnd arc_weak_lock(wref *w) {
     if (!w) return NULL;
     arc_lock();
     arc_hdr *t = w->target;
     hnd out = NULL;
-    if (t && w->alive && !grave_has(t) && t->magic == ARC_MAGIC_LIVE &&
+    if (t && w->alive && !grave_has_locked(t) && t->magic == ARC_MAGIC_LIVE &&
         !(t->flags & ARC_F_DYING) && t->strong > 0 && t->strong < INT32_MAX) {
-        InterlockedIncrement((volatile LONG *)&t->strong);
+        t->strong++;
         out = t;
     }
     arc_unlock();
     return out;
 }
 
-/* 只查询弱引用是否仍指向存活对象，不提升、不加计数，因此结果只具有
- * 瞬时参考价值。
+/* 查询弱引用是否仍指向强存活的可用对象。strong 归零进入待析构队列的瞬间，
+ * dec_ref 已在锁内置空弱引用，因此这里与 weak_lock 的判定保持一致。
  */
 int arc_weak_alive(wref *w) {
     if (!w) return 0;
     arc_lock();
-    int alive = w->alive && w->target != NULL;
+    arc_hdr *t = w->target;
+    int alive = w->alive && t && t->magic == ARC_MAGIC_LIVE &&
+                !(t->flags & ARC_F_DYING) && t->strong > 0;
     arc_unlock();
     return alive;
 }
 
-/* 释放弱引用本身（不是对象），从对象的弱链表里摘除并释放 wref。
- */
+/* 释放弱引用本身（不是对象），从对象的弱链表里摘除并释放 wref。 */
 void arc_weak_drop(wref *w) {
     if (!w) return;
     arc_lock();
     arc_hdr *t = w->target;
-    if (t) {
+    if (t && w->alive) {
         wref **link = &t->weaks;
+        int found = 0;
         while (*link) {
             if (*link == w) {
                 *link = w->next;
+                found = 1;
                 break;
             }
             link = &(*link)->next;
         }
-        if (t->weak > 0) t->weak--;
+        if (found && t->weak > 0) t->weak--;
     }
     w->target = NULL;
     w->alive = 0;
     w->next = NULL;
     arc_unlock();
     ws_free(w, __FILE__, __LINE__);
-}
-
-/* the object is going away: every weak ref must stop pointing at it */
-static void detach_weaks(arc_hdr *h) {
-    arc_lock();
-    for (wref *w = h->weaks; w; w = w->next) {
-        w->target = NULL;
-        w->alive = 0;
-    }
-    h->weaks = NULL;
-    h->weak = 0;
-    arc_unlock();
 }
 
 /* ------------------------------------------------------------------- vector */
@@ -475,13 +512,16 @@ static void vec_init(arc_vec *v) {
 
 static void vec_push(arc_vec *v, arc_hdr *h) {
     if (v->count == v->cap) {
-        size_t cap = v->cap * 2;
+        if (v->count == SIZE_MAX) arc_fatal_overflow("vector");
+        size_t cap = grow_cap(v->cap, v->count + 1, sizeof(arc_hdr *),
+                              ARC_VEC_INLINE, "vector");
         arc_hdr **p;
         if (v->items == v->inl) {
             p = (arc_hdr **)ws_malloc(cap * sizeof(arc_hdr *), __FILE__, __LINE__);
             memcpy(p, v->inl, sizeof(v->inl));
         } else {
-            p = (arc_hdr **)ws_realloc(v->items, cap * sizeof(arc_hdr *), __FILE__, __LINE__);
+            p = (arc_hdr **)ws_realloc(v->items, cap * sizeof(arc_hdr *),
+                                       __FILE__, __LINE__);
         }
         v->items = p;
         v->cap = cap;
@@ -497,77 +537,89 @@ static void vec_free(arc_vec *v) {
 
 /* --------------------------------------------------------------- teardown */
 
-static void bad_release_ptr(const void *p, const char *file, int line) {
-    arc_lock();
+/* caller holds g_arc_cs */
+static void bad_release_ptr_locked(const void *p, const char *file, int line) {
     g_bad_release++;
-    arc_unlock();
     fprintf(stderr, "winshell: arc: release/retain of dead handle %p at %s:%d\n", p,
             file ? file : "?", line);
 }
 
-static void bad_release(arc_hdr *h, const char *file, int line) {
-    arc_lock();
+/* caller holds g_arc_cs */
+static void bad_release_locked(arc_hdr *h, const char *file, int line) {
     g_bad_release++;
-    arc_unlock();
     fprintf(stderr, "winshell: arc: release/retain of dead %s handle %s:%d at %s:%d\n",
-            arc_type_name(h->type), h->file ? h->file : "?", h->line, file ? file : "?", line);
+            arc_type_name(h->type), h->file ? h->file : "?", h->line,
+            file ? file : "?", line);
 }
 
 static void drain(arc_vec *pending);
 
-/* 强计数减一。归零时不立刻递归析构，而是把对象推进 pending 队列，
- * 由 drain 循环处理——递归析构长链表会把栈打爆，迭代才安全。
- * 计数已经为 0 或对象处于 DYING 时再次 release 属于逻辑错误：
- * 记一次 bad release 并忽略，绝不把计数减成负数。
+/* 强计数减一。所有计数读写都在 g_arc_cs 内；归零时立刻置空弱引用并把对象
+ * 推进 pending 队列，由 drain 迭代析构（避免长链递归爆栈）。计数已为 0 或
+ * 对象处于 DYING 时再次 release 属于逻辑错误：记 bad release 并忽略，
+ * 绝不把计数减成负数；持有 DYING 对象的回边只做不减到负数的记账。
  */
 static void dec_ref(arc_hdr *h, arc_vec *pending, const char *file, int line) {
     if (!h) return;
-    if (grave_has(h)) { /* remembered dead address: never dereference it */
-        bad_release_ptr(h, file, line);
+    arc_lock();
+    if (grave_has_locked(h)) { /* best-effort diagnostic: recent dead address */
+        bad_release_ptr_locked(h, file, line);
+        arc_unlock();
         return;
     }
     if (h->magic != ARC_MAGIC_LIVE) {
-        bad_release(h, file, line);
+        bad_release_locked(h, file, line);
+        arc_unlock();
         return;
     }
     if (h->flags & ARC_F_DYING) {
-        /* a back edge into a subgraph that is already being torn down: the
-           counter is informational from here on, but it must not go negative
-           or the collector's "outside ref" test would read nonsense */
-        LONG left = InterlockedDecrement((volatile LONG *)&h->strong);
-        if (left < 0) InterlockedIncrement((volatile LONG *)&h->strong);
+        if (h->strong > 0) h->strong--;
+        arc_unlock();
         return;
     }
-    LONG left = InterlockedDecrement((volatile LONG *)&h->strong);
-    if (left > 0) return;
-    if (left < 0) {
-        InterlockedIncrement((volatile LONG *)&h->strong);
-        bad_release(h, file, line);
+    if (h->strong <= 0) {
+        bad_release_locked(h, file, line);
+        arc_unlock();
         return;
     }
-    vec_push(pending, h);
+    h->strong--;
+    if (h->strong == 0) {
+        /* 归零即断开弱引用：weak_alive 与 weak_lock 从此刻起一致地判定死亡，
+           不必等到 drain 稍后执行 destroy_one。 */
+        detach_weaks_locked(h);
+        vec_push(pending, h);
+    }
+    arc_unlock();
 }
 
-static void visit_dec(hnd child, void *ctx) { dec_ref((arc_hdr *)child, (arc_vec *)ctx, __FILE__, __LINE__); }
+static void visit_dec(hnd child, void *ctx) {
+    dec_ref((arc_hdr *)child, (arc_vec *)ctx, __FILE__, __LINE__);
+}
 
-/* 析构单个对象：先标记 DYING，断开所有弱引用（让 weak_lock 立刻返回 NULL），
- * 再把对象的出边逐个 dec_ref 放进 pending，最后调用户 dtor 释放非 ARC 资源。
- * 出边只是“记账”并进入 pending，真正的析构由 drain 在下一轮迭代完成，所以
- * dtor 看到的子对象此刻仍然存活；反过来，先记出边也能防止 dtor 里的 retain
- * 把一个已经进入待销毁队列的对象又“复活”成半死状态。
+/* 析构单个对象：先标记 DYING 并摘除弱引用，再扫描出边把子对象推进 pending，
+ * 最后调用户 dtor 释放非 ARC 资源，再标记 DEAD/记墓碑/释放内存。
+ * 计数与状态迁移都在锁内；scan/dtor 在锁外执行，避免用户代码长时间阻塞
+ * 其他线程的 retain/release（arc_collect 自身已持有外层锁，递归临界区保证
+ * 同一线程仍能进入这些路径）。
  */
 static void destroy_one(arc_hdr *o, arc_vec *pending) {
+    arc_lock();
+    if (o->magic != ARC_MAGIC_LIVE) {
+        arc_unlock();
+        return;
+    }
     o->flags |= ARC_F_DYING;
-    registry_del(o);
-    detach_weaks(o);
+    registry_del_locked(o);
+    detach_weaks_locked(o);
+    arc_unlock();
     if (o->scan) o->scan(o, visit_dec, pending);
     if (o->dtor) o->dtor(o);
+    arc_lock();
     o->magic = ARC_MAGIC_DEAD;
     o->strong = 0;
     o->dtor = NULL;
     o->scan = NULL;
-    grave_add(o);
-    arc_lock();
+    grave_add_locked(o);
     g_free_count++;
     arc_unlock();
     ws_free(o, __FILE__, __LINE__);
@@ -587,19 +639,11 @@ static void drain(arc_vec *pending) {
 hnd arc_retain_(hnd h, const char *file, int line) {
     if (!h) return NULL;
     arc_lock();
-    if (grave_has(h)) {
+    if (grave_has_locked(h) || h->magic != ARC_MAGIC_LIVE ||
+        (h->flags & ARC_F_DYING) || h->strong <= 0 || h->strong == INT32_MAX) {
+        /* never hand a dead handle back to the caller */
+        bad_release_ptr_locked(h, file, line);
         arc_unlock();
-        bad_release_ptr(h, file, line);
-        return NULL; /* never hand a dead handle back to the caller */
-    }
-    if (h->magic != ARC_MAGIC_LIVE || (h->flags & ARC_F_DYING) || h->strong <= 0) {
-        arc_unlock();
-        bad_release_ptr(h, file, line);
-        return NULL;
-    }
-    if (h->strong == INT32_MAX) { /* absurd, but never wrap into a negative */
-        arc_unlock();
-        bad_release_ptr(h, file, line);
         return NULL;
     }
     h->strong++;
@@ -632,8 +676,6 @@ static void visit_mark(hnd child, void *ctx) {
     vec_push(stack, c);
 }
 
-
-
 static void visit_release_live(hnd child, void *ctx) {
     arc_hdr *c = (arc_hdr *)child;
     if (!c || (c->flags & ARC_F_GARBAGE)) return;
@@ -642,21 +684,26 @@ static void visit_release_live(hnd child, void *ctx) {
 
 /* 环收集：先对所有对象做一次“外部引用计数”统计（visit_count），
  * 计数为 0 的说明只被环内部引用，标记后统一回收。
- * 采用标记-清扫而非引用计数，是因为环无法靠计数归零发现；
- * 要求对象图静止（没有其他线程在改图），否则统计结果不可信。
+ * 采用标记-清扫而非引用计数，是因为环无法靠计数归零发现。
+ * 整个收集过程持有 g_arc_cs（递归锁，内部 dec_ref/destroy_one 可重入），
+ * 因此并发线程的 ARC 生命周期操作会被串行化到收集结束；调用方仍需保证
+ * 没有线程在锁外直接改写对象 payload 图，且后台作业已静止。
  * 返回回收的对象数，供诊断输出。
  */
 size_t arc_collect(void) {
-    if (InterlockedCompareExchange((volatile LONG *)&g_collecting, 1, 0) != 0) return 0;
+    arc_lock();
+    if (g_collecting) {
+        arc_unlock();
+        return 0;
+    }
+    g_collecting = 1;
 
     arc_vec all, stack, garbage;
     vec_init(&all);
     vec_init(&stack);
     vec_init(&garbage);
 
-    arc_lock();
     for (arc_hdr *h = g_live; h; h = h->next) vec_push(&all, h);
-    arc_unlock();
 
     for (size_t i = 0; i < all.count; i++) {
         all.items[i]->gc_refs = 0;
@@ -706,12 +753,14 @@ size_t arc_collect(void) {
         for (size_t i = 0; i < garbage.count; i++) {
             arc_hdr *g = garbage.items[i];
             if (g->magic != ARC_MAGIC_LIVE) continue;
-            registry_del(g);
-            detach_weaks(g);
+            registry_del_locked(g);
+            detach_weaks_locked(g);
             if (g->dtor) g->dtor(g);
             g->magic = ARC_MAGIC_DEAD;
             g->strong = 0;
-            grave_add(g);
+            g->dtor = NULL;
+            g->scan = NULL;
+            grave_add_locked(g);
             ws_free(g, __FILE__, __LINE__);
             freed++;
         }
@@ -720,20 +769,42 @@ size_t arc_collect(void) {
     vec_free(&garbage);
     vec_free(&all);
 
-    arc_lock();
     g_cycle_count += freed;
     g_free_count += freed;
+    g_collecting = 0;
     arc_unlock();
-    InterlockedExchange((volatile LONG *)&g_collecting, 0);
     return freed;
 }
 
 /* ------------------------------------------------------------ diagnostics */
 
-size_t arc_live_objects(void) { return g_live_count; }
-size_t arc_total_free(void) { return g_free_count; }
-size_t arc_bad_releases(void) { return g_bad_release; }
-size_t arc_collected_cycles(void) { return g_cycle_count; }
+size_t arc_live_objects(void) {
+    arc_lock();
+    size_t n = g_live_count;
+    arc_unlock();
+    return n;
+}
+
+size_t arc_total_free(void) {
+    arc_lock();
+    size_t n = g_free_count;
+    arc_unlock();
+    return n;
+}
+
+size_t arc_bad_releases(void) {
+    arc_lock();
+    size_t n = g_bad_release;
+    arc_unlock();
+    return n;
+}
+
+size_t arc_collected_cycles(void) {
+    arc_lock();
+    size_t n = g_cycle_count;
+    arc_unlock();
+    return n;
+}
 
 /* 打印诊断：活动对象数、按类型统计、坏释放次数；verbose 时逐条列出
  * 存活对象的类型与创建位置。只在调试与退出时调用。
