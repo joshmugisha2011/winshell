@@ -695,6 +695,86 @@ try {
     }
 } finally {
     Remove-Item -LiteralPath $jp -Recurse -Force -ErrorAction SilentlyContinue
+}Write-Host '[verify] xargs streaming, batching and GNU semantics fixes (1.3.20)' -ForegroundColor Cyan
+$xp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_x_$PID")
+[IO.Directory]::CreateDirectory($xp) | Out-Null
+$xa = [IO.Path]::Combine($xp, 'xa.txt'); $xe = [IO.Path]::Combine($xp, 'xe.txt')
+$x0 = [IO.Path]::Combine($xp, 'x0.bin'); $xd = [IO.Path]::Combine($xp, 'xd.txt')
+$xl = [IO.Path]::Combine($xp, 'xl.txt'); $xempty = [IO.Path]::Combine($xp, 'xempty.txt')
+$xbig = [IO.Path]::Combine($xp, 'xbig.txt'); $xscript = [IO.Path]::Combine($xp, 'run.sh')
+try {
+    $u8 = New-Object Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($xa, "a b`nc`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($xe, "a END b`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($x0, "a`0b c`0", $u8) | Out-Null
+    [IO.File]::WriteAllText($xd, "a,,b,", $u8) | Out-Null
+    [IO.File]::WriteAllText($xl, "a b`nc d`ne`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($xempty, "", $u8) | Out-Null
+    $sb = New-Object Text.StringBuilder
+    for ($k = 0; $k -lt 4500; $k++) { [void]$sb.Append("w$k ") }
+    [IO.File]::WriteAllText($xbig, $sb.ToString(), $u8) | Out-Null
+    $xlines = @(
+        "xargs printf '[%s]\n' < '@XA@'",
+        "echo '---'",
+        "xargs -n 2 printf '<%s>\n' < '@XA@'",
+        "echo '---'",
+        "xargs -L 2 printf '[%s]\n' < '@XL@'",
+        "echo '---'",
+        "xargs -I {} printf '<%s>\n' 'pre{}post' < '@XA@'",
+        "echo '---'",
+        "xargs -0 printf '[%s]\n' < '@X0@'",
+        "echo '---'",
+        "xargs -d , printf '[%s]\n' < '@XD@'",
+        "echo '---'",
+        "xargs -E END printf '[%s]\n' < '@XE@'",
+        "echo '---'",
+        "xargs --max-args=2 printf '[%s]\n' < '@XA@'",
+        "echo '---'",
+        "xargs -P 2 -n 1 printf '[%s]\n' < '@XA@'",
+        "echo '---'",
+        "xargs -a '@XA@' printf '[%s]\n'",
+        "echo '---'",
+        "xargs -r printf '[%s]\n' < '@XEMPTY@'",
+        "echo '---'",
+        "xargs printf '%s\n' < '@XBIG@' | wc -l",
+        "echo '---'",
+        "xargs -s 200 printf '%s\n' < '@XBIG@' | wc -l",
+        "echo '---'",
+        "printf 'x -n 3\n' | xargs -- printf '[%s]\n'"
+    )
+    $xcmd = $xlines -join "`n"
+    $xcmd = $xcmd.Replace('@XA@', ($xa -replace '\\', '/')).Replace('@XE@', ($xe -replace '\\', '/')).Replace('@X0@', ($x0 -replace '\\', '/')).Replace('@XD@', ($xd -replace '\\', '/')).Replace('@XL@', ($xl -replace '\\', '/')).Replace('@XEMPTY@', ($xempty -replace '\\', '/')).Replace('@XBIG@', ($xbig -replace '\\', '/'))
+    [IO.File]::WriteAllText($xscript, $xcmd, $u8) | Out-Null
+    $xout = (& $shell $xscript 2>&1 | Out-String).TrimEnd()
+    $xexp = @(
+        '[a]', '[b]', '[c]',
+        '---', '<a>', '<b>', '<c>',
+        '---', '[a]', '[b]', '[c]', '[d]', '[e]',
+        '---', '<prea bpost>', '<precpost>',
+        '---', '[a]', '[b c]',
+        '---', '[a]', '[b]',
+        '---', '[a]',
+        '---', '[a]', '[b]', '[c]',
+        '---', '[a]', '[b]', '[c]',
+        '---', '[a]', '[b]', '[c]',
+        '---', '---',
+        '4500',
+        '---', '4500',
+        '---', '[x]', '[-n]', '[3]'
+    ) -join "`n"
+    if (($xout -replace "`r`n", "`n") -ne $xexp) {
+        throw "xargs regression failed: output=$xout"
+    }
+    foreach ($xbad in @('xargs -n 2x printf x', 'xargs -n 0 printf x', 'xargs -L 0 printf x', 'xargs -P -1 printf x', 'xargs -s 0 printf x', "xargs -d ':x' printf x", 'xargs --bogus printf x', "xargs -a `"$xp\missing_x`" printf x", 'xargs -s 2 printf x')) {
+        $null = & $shell -c $xbad 2>$null
+        if ($LASTEXITCODE -ne 1) { throw "xargs strict option check failed for [$xbad]: exit=$LASTEXITCODE" }
+    }
+    $null = & $shell -c "printf 'x`n' | xargs nosuchcmd_x" 2>$null
+    if ($LASTEXITCODE -ne 127) { throw "xargs missing command check failed: exit=$LASTEXITCODE" }
+    $null = & $shell -c "printf 'x`ny`n' | xargs -n 1 sh -c 'exit 255'" 2>$null
+    if ($LASTEXITCODE -ne 124) { throw "xargs exit 255 check failed: exit=$LASTEXITCODE" }
+} finally {
+    Remove-Item -LiteralPath $xp -Recurse -Force -ErrorAction SilentlyContinue
 }if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

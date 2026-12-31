@@ -16,6 +16,9 @@
 
 /* ------------------------------------------------------------------ xargs */
 
+#define XARGS_MAX_LINE 30000 /* Windows CreateProcess 命令行上限 32767，留余量 */
+#define XARGS_MAX_NUM  100000000L
+
 /* single-quote a word for the shell parser: ' -> '\'' */
 static void sh_quote(strbuf *b, const char *s) {
     sb_addc(b, '\'');
@@ -26,166 +29,488 @@ static void sh_quote(strbuf *b, const char *s) {
     sb_addc(b, '\'');
 }
 
-/* default mode: split on blanks, honour quotes and backslash like GNU xargs */
-static void xargs_split(const char *data, size_t len, int nul, int delim, strvec *out) {
-    if (nul) {
-        size_t start = 0;
-        for (size_t i = 0; i <= len; i++) {
-            if (i == len || data[i] == 0) {
-                if (i > start) sv_push_own(out, xstrndup(data + start, i - start));
-                start = i + 1;
-            }
-        }
-        return;
-    }
-    if (delim > 0) {
-        /* -d：单字符分隔，不做引号/转义处理，分隔符以外的字节原样保留 */
-        size_t start = 0;
-        for (size_t i = 0; i <= len; i++) {
-            if (i == len || (unsigned char)data[i] == (unsigned char)delim) {
-                if (i > start) sv_push_own(out, xstrndup(data + start, i - start));
-                start = i + 1;
-            }
-        }
-        return;
-    }
-    strbuf w;
-    sb_init(&w);
-    char quote = 0;
-    for (size_t i = 0; i < len; i++) {
-        char ch = data[i];
-        if (quote) {
-            if (ch == quote) quote = 0;
-            else sb_addc(&w, ch);
-            continue;
-        }
-        if (ch == '\'' || ch == '"') {
-            quote = ch;
-            continue;
-        }
-        if (ch == '\\' && i + 1 < len) {
-            sb_addc(&w, data[++i]);
-            continue;
-        }
-        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
-            if (w.len) {
-                sv_push(out, sb_cstr(&w));
-                sb_reset(&w);
-            }
-            continue;
-        }
-        sb_addc(&w, ch);
-    }
-    if (w.len) sv_push(out, sb_cstr(&w));
-    sb_free(&w);
+static size_t xargs_quote_len(const char *s) {
+    size_t n = 2;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        n += (*p == '\'') ? 4 : 1;
+    return n;
 }
 
-static int xargs_exec(strbuf *line) {
-    int st = g_shell ? shell_exec_line(g_shell, sb_cstr(line)) : 127;
-    sb_free(line);
-    if (st == 127) return 127;
-    return st == 0 ? 0 : 123;
+typedef struct {
+    HANDLE h;
+    int own;
+    const char *name;
+    unsigned char buf[65536];
+    size_t len, pos;
+    int eof;
+} xr_reader;
+
+typedef struct {
+    int raw_mode;           /* -0 或 -d：按单字节分隔，不做引号/转义 */
+    int delim;
+    int line_max;           /* -L/-l：每条命令最多 N 个物理行 */
+    int batch;              /* -n：每条命令最多 N 个参数 */
+    int max_chars;          /* -s 或 Windows 安全默认上限 */
+    int exit_on_size;       /* -x */
+    int verbose;            /* -t */
+    int run_empty;          /* 默认 1；-r 置 0 */
+    const char *repl;       /* -I/-i */
+    const char *eof_str;    /* -E */
+    const char *infile;     /* -a */
+    strvec base;
+    strbuf base_line;
+    strbuf cmd;
+    size_t cmd_len;
+    size_t batch_count;
+    int status;
+    int stop_read;
+    int fatal;
+    int ran_any;
+    int items_seen;
+    int saw_lines;
+    int line_count;
+    strbuf line_chunk;
+} xargs_ctx;
+
+static int xr_fill(xr_reader *r) {
+    if (r->pos < r->len) return 1;
+    if (r->eof) return 0;
+    size_t got = 0;
+    int rc = fs_read_chunk(r->h, r->buf, sizeof r->buf, &got);
+    if (rc < 0) {
+        r->eof = 1;
+        return -1;
+    }
+    if (rc == 0) {
+        r->eof = 1;
+        return 0;
+    }
+    r->len = got;
+    r->pos = 0;
+    return 1;
 }
 
-static int xargs_run(strvec *base, strvec *items, size_t from, size_t to) {
-    strbuf line;
-    sb_init(&line);
-    for (size_t i = 0; i < base->count; i++) {
-        if (i) sb_addc(&line, ' ');
-        sh_quote(&line, base->items[i]);
+static void xargs_exec_line(xargs_ctx *x, const char *line) {
+    if (x->fatal) return;
+    if (x->verbose) errf("%s\n", line);
+    int st = g_shell ? shell_exec_line(g_shell, line) : 127;
+    x->ran_any = 1;
+    if (st == 127) {
+        x->status = 127;
+        x->stop_read = 1;
+        x->fatal = 1;
+    } else if (st == 255) {
+        x->status = 124;
+        x->stop_read = 1;
+        x->fatal = 1;
+    } else if (st != 0) {
+        if (x->status == 0 || x->status == 123) x->status = 123;
     }
-    for (size_t i = from; i < to; i++) {
-        if (line.len) sb_addc(&line, ' ');
-        sh_quote(&line, items->items[i]);
-    }
-    return xargs_exec(&line);
 }
 
-/* -I：把基础参数里出现的替换串换成当前输入项，一次只跑一项 */
-static int xargs_run_repl(strvec *base, const char *repl, const char *item) {
+static void xargs_reset_cmd(xargs_ctx *x) {
+    sb_reset(&x->cmd);
+    sb_add(&x->cmd, x->base_line.data ? x->base_line.data : "", x->base_line.len);
+    x->cmd_len = x->base_line.len;
+    x->batch_count = 0;
+}
+
+static void xargs_flush(xargs_ctx *x) {
+    if (x->fatal || x->batch_count == 0) return;
+    xargs_exec_line(x, sb_cstr(&x->cmd));
+    xargs_reset_cmd(x);
+}
+
+static void xargs_run_repl_line(xargs_ctx *x, const char *item) {
     strbuf line, piece;
     sb_init(&line);
     sb_init(&piece);
-    for (size_t i = 0; i < base->count; i++) {
+    for (size_t i = 0; i < x->base.count; i++) {
         if (i) sb_addc(&line, ' ');
-        const char *s = base->items[i];
-        if (!strstr(s, repl)) {
+        const char *s = x->base.items[i];
+        if (!strstr(s, x->repl)) {
             sh_quote(&line, s);
             continue;
         }
         sb_reset(&piece);
         for (const char *p = s; *p;) {
-            const char *hit = strstr(p, repl);
+            const char *hit = strstr(p, x->repl);
             if (!hit) {
                 sb_adds(&piece, p);
                 break;
             }
             sb_add(&piece, p, (size_t)(hit - p));
             sb_adds(&piece, item);
-            p = hit + strlen(repl);
+            p = hit + strlen(x->repl);
         }
         sh_quote(&line, sb_cstr(&piece));
     }
-    sb_free(&piece);
-    return xargs_exec(&line);
-}
-
-/* -I 模式下输入按行切分，行首空白丢弃，行尾 \r 去掉 */
-static void xargs_split_lines(const char *data, size_t len, strvec *out) {
-    size_t start = 0;
-    for (size_t i = 0; i <= len; i++) {
-        if (i == len || data[i] == '\n') {
-            size_t a = start, b = i;
-            while (a < b && (data[a] == ' ' || data[a] == '\t')) a++;
-            while (b > a && (data[b - 1] == '\r' || data[b - 1] == ' ' || data[b - 1] == '\t')) b--;
-            if (b > a) sv_push_own(out, xstrndup(data + a, b - a));
-            start = i + 1;
-        }
+    if (x->max_chars > 0 && line.len > (size_t)x->max_chars) {
+        errf("xargs: cannot fit single argument within argument list size limit\n");
+        x->status = 1;
+        x->stop_read = 1;
+        x->fatal = 1;
+    } else {
+        xargs_exec_line(x, sb_cstr(&line));
     }
+    sb_free(&piece);
+    sb_free(&line);
 }
 
-/* xargs — 由标准输入构造命令行。
- * 用法：xargs [-0] [-n N] 命令...
- * 要点：默认按空白切分并处理引号与反斜杠。
- */
-static void xargs_truncate_eof(strvec *v, const char *eof_str) {
-    if (!eof_str || !*eof_str) return;
-    for (size_t i = 0; i < v->count; i++) {
-        if (strcmp(v->items[i], eof_str) == 0) {
-            for (size_t j = i; j < v->count; j++) {
-                xfree(v->items[j]);
-                v->items[j] = NULL;
-            }
-            v->count = i;
+static void xargs_add_item(xargs_ctx *x, const char *item) {
+    if (x->stop_read || x->fatal) return;
+    if (x->eof_str && *x->eof_str && strcmp(item, x->eof_str) == 0) {
+        x->stop_read = 1;
+        return;
+    }
+    x->items_seen++;
+    if (x->repl) {
+        xargs_run_repl_line(x, item);
+        return;
+    }
+    size_t ql = xargs_quote_len(item);
+    for (;;) {
+        size_t add = 1 + ql; /* cmd 从 base_line 开始，第一项前也要有空格 */
+        if (x->max_chars <= 0 || x->cmd_len + add <= (size_t)x->max_chars) {
+            sb_addc(&x->cmd, ' ');
+            sh_quote(&x->cmd, item);
+            x->cmd_len += add;
+            x->batch_count++;
+            break;
+        }
+        if (x->batch_count == 0) {
+            errf("xargs: cannot fit single argument within argument list size limit\n");
+            x->status = 1;
+            x->stop_read = 1;
+            x->fatal = 1;
             return;
         }
-    }
-}
-
-static int xargs_decode_delim(const char *v) {
-    if (v[0] == '\\' && v[1] && !v[2]) {
-        switch (v[1]) {
-        case 'n': return '\n';
-        case 't': return '\t';
-        case 'r': return '\r';
-        case '0': return '\0';
-        case '\\': return '\\';
-        case 'a': return '\a';
-        case 'b': return '\b';
-        case 'f': return '\f';
-        case 'v': return '\v';
-        default: return (unsigned char)v[1];
+        if (x->exit_on_size) {
+            errf("xargs: argument line too long\n");
+            x->status = 1;
+            x->stop_read = 1;
+            x->fatal = 1;
+            return;
         }
+        xargs_flush(x);
+        if (x->stop_read || x->fatal) return;
     }
-    if (v[1]) return -1;
-    return (unsigned char)v[0];
+    if (x->batch > 0 && (int)x->batch_count >= x->batch) xargs_flush(x);
 }
 
-int applet_xargs(int argc, char **argv) {
-    int nul = 0, batch = 0, run_empty = 1, delim = 0, line_max = 0;
-    const char *repl = NULL;
-    const char *infile = NULL;
-    const char *eof_str = NULL;
+typedef struct {
+    strbuf tok;
+    int has_tok;
+    char quote;
+    int pending_esc;
+} xp_state;
+
+static void xp_init(xp_state *p) {
+    memset(p, 0, sizeof(*p));
+    sb_init(&p->tok);
+}
+
+static void xp_free(xp_state *p) { sb_free(&p->tok); }
+
+static void xargs_default_feed(xargs_ctx *x, xp_state *p, const char *data, size_t len) {
+    for (size_t i = 0; i < len && !x->stop_read && !x->fatal; i++) {
+        unsigned char ch = (unsigned char)data[i];
+        if (p->pending_esc) {
+            sb_addc(&p->tok, (char)ch);
+            p->has_tok = 1;
+            p->pending_esc = 0;
+            continue;
+        }
+        if (p->quote) {
+            if (ch == (unsigned char)p->quote) p->quote = 0;
+            else {
+                sb_addc(&p->tok, (char)ch);
+                p->has_tok = 1;
+            }
+            continue;
+        }
+        if (ch == '\'' || ch == '"') {
+            p->quote = (char)ch;
+            continue;
+        }
+        if (ch == '\\') {
+            p->pending_esc = 1;
+            continue;
+        }
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+            if (p->has_tok) {
+                xargs_add_item(x, sb_cstr(&p->tok));
+                sb_reset(&p->tok);
+                p->has_tok = 0;
+            }
+            continue;
+        }
+        sb_addc(&p->tok, (char)ch);
+        p->has_tok = 1;
+    }
+}
+
+static void xargs_default_end(xargs_ctx *x, xp_state *p) {
+    if (p->pending_esc) {
+        sb_addc(&p->tok, '\\');
+        p->has_tok = 1;
+        p->pending_esc = 0;
+    }
+    if (p->has_tok && !x->stop_read && !x->fatal) {
+        xargs_add_item(x, sb_cstr(&p->tok));
+    }
+    sb_reset(&p->tok);
+    p->has_tok = 0;
+    p->quote = 0;
+}
+
+static void xargs_process_line_chunk(xargs_ctx *x) {
+    if (!x->stop_read && !x->fatal && x->line_chunk.len > 0) {
+        xp_state p;
+        xp_init(&p);
+        xargs_default_feed(x, &p, x->line_chunk.data ? x->line_chunk.data : "", x->line_chunk.len);
+        if (!x->stop_read && !x->fatal) xargs_default_end(x, &p);
+        xp_free(&p);
+    }
+    sb_reset(&x->line_chunk);
+    x->line_count = 0;
+    if (!x->stop_read && !x->fatal) xargs_flush(x);
+}
+
+static void xargs_handle_text_line(xargs_ctx *x, strbuf *line) {
+    if (line->len > 0 && line->data[line->len - 1] == '\r') {
+        line->len--;
+        line->data[line->len] = 0;
+    }
+    if (x->repl) {
+        size_t a = 0, b = line->len;
+        while (a < b && (line->data[a] == ' ' || line->data[a] == '\t')) a++;
+        while (b > a && (line->data[b - 1] == ' ' || line->data[b - 1] == '\t')) b--;
+        if (b > a) {
+            char *tmp = xstrndup(line->data + a, b - a);
+            xargs_add_item(x, tmp);
+            xfree(tmp);
+        }
+    } else if (x->line_max > 0) {
+        x->saw_lines = 1;
+        if (x->line_count > 0) sb_addc(&x->line_chunk, ' ');
+        sb_add(&x->line_chunk, line->data ? line->data : "", line->len);
+        x->line_count++;
+        if (x->line_count >= x->line_max) xargs_process_line_chunk(x);
+    }
+}
+
+static int xargs_read_error(xargs_ctx *x, xr_reader *r) {
+    errf("xargs: %s: %s\n", r->name ? r->name : "-", ws_strerror());
+    x->status = 1;
+    x->stop_read = 1;
+    x->fatal = 1;
+    return -1;
+}
+
+static void xargs_run_record_mode(xargs_ctx *x, xr_reader *r) {
+    strbuf item;
+    sb_init(&item);
+    for (;;) {
+        if (ws_cancel_requested()) { x->status = 130; x->stop_read = 1; x->fatal = 1; break; }
+        int fr = xr_fill(r);
+        if (fr < 0) { xargs_read_error(x, r); break; }
+        if (fr == 0) break;
+        while (r->pos < r->len && !x->stop_read && !x->fatal) {
+            unsigned char ch = r->buf[r->pos++];
+            if ((int)ch == x->delim) {
+                if (item.len > 0) {
+                    xargs_add_item(x, sb_cstr(&item));
+                    sb_reset(&item);
+                }
+            } else {
+                sb_addc(&item, (char)ch);
+            }
+        }
+        if (x->stop_read || x->fatal) break;
+    }
+    if (!x->stop_read && !x->fatal && item.len > 0) xargs_add_item(x, sb_cstr(&item));
+    sb_free(&item);
+}
+
+static void xargs_run_line_mode(xargs_ctx *x, xr_reader *r) {
+    strbuf line;
+    sb_init(&line);
+    for (;;) {
+        if (ws_cancel_requested()) { x->status = 130; x->stop_read = 1; x->fatal = 1; break; }
+        int fr = xr_fill(r);
+        if (fr < 0) { xargs_read_error(x, r); break; }
+        if (fr == 0) break;
+        while (r->pos < r->len && !x->stop_read && !x->fatal) {
+            unsigned char ch = r->buf[r->pos++];
+            if (ch == '\n') {
+                xargs_handle_text_line(x, &line);
+                sb_reset(&line);
+            } else {
+                sb_addc(&line, (char)ch);
+            }
+        }
+        if (x->stop_read || x->fatal) break;
+    }
+    if (!x->stop_read && !x->fatal && line.len > 0) xargs_handle_text_line(x, &line);
+    if (!x->stop_read && !x->fatal && x->line_max > 0 && !x->repl && x->line_count > 0)
+        xargs_process_line_chunk(x);
+    sb_free(&line);
+}
+
+static void xargs_run_default_mode(xargs_ctx *x, xr_reader *r) {
+    xp_state p;
+    xp_init(&p);
+    for (;;) {
+        if (ws_cancel_requested()) { x->status = 130; x->stop_read = 1; x->fatal = 1; break; }
+        int fr = xr_fill(r);
+        if (fr < 0) { xargs_read_error(x, r); break; }
+        if (fr == 0) break;
+        xargs_default_feed(x, &p, (const char *)(r->buf + r->pos), r->len - r->pos);
+        r->pos = r->len;
+        if (x->stop_read || x->fatal) break;
+    }
+    if (!x->stop_read && !x->fatal) xargs_default_end(x, &p);
+    xp_free(&p);
+}
+
+static void xargs_finish(xargs_ctx *x) {
+    if (x->repl || x->fatal) return;
+    if (x->batch_count > 0) {
+        xargs_flush(x);
+        return;
+    }
+    if (!x->ran_any && x->run_empty && !x->saw_lines) {
+        xargs_exec_line(x, sb_cstr(&x->base_line));
+    }
+}
+
+static int xargs_num(const char *opt, const char *v, long lo, long *out) {
+    if (!v || !*v) {
+        errf("xargs: invalid number \"%s\" for -%s option\n", v ? v : "", opt);
+        return -1;
+    }
+    errno = 0;
+    char *end = NULL;
+    long val = strtol(v, &end, 10);
+    if (errno == ERANGE || !end || *end || end == v || val > XARGS_MAX_NUM) {
+        errf("xargs: invalid number \"%s\" for -%s option\n", v, opt);
+        return -1;
+    }
+    if (val < lo) {
+        errf("xargs: value %ld for -%s option should be >= %ld\n", val, opt, lo);
+        return -1;
+    }
+    *out = val;
+    return 0;
+}
+
+static int xargs_decode_delim(const char *v, int *out) {
+    if (!v || !*v) return -1;
+    const unsigned char *p = (const unsigned char *)v;
+    int ch = 0;
+    if (*p != '\\') {
+        if (p[1]) return -1;
+        *out = p[0];
+        return 0;
+    }
+    p++;
+    if (!*p) return -1;
+    switch (*p) {
+    case 'a': ch = '\a'; p++; break;
+    case 'b': ch = '\b'; p++; break;
+    case 'f': ch = '\f'; p++; break;
+    case 'n': ch = '\n'; p++; break;
+    case 'r': ch = '\r'; p++; break;
+    case 't': ch = '\t'; p++; break;
+    case 'v': ch = '\v'; p++; break;
+    case '\\': ch = '\\'; p++; break;
+    case 'x': {
+        p++;
+        int val = 0, digits = 0;
+        while (*p && isxdigit(*p) && digits < 2) {
+            val = val * 16 + (isdigit(*p) ? (*p - '0') : (tolower(*p) - 'a' + 10));
+            p++;
+            digits++;
+        }
+        if (!digits) return -1;
+        ch = val;
+        break;
+    }
+    default:
+        if (*p >= '0' && *p <= '7') {
+            int val = 0, digits = 0;
+            while (*p >= '0' && *p <= '7' && digits < 3) {
+                val = val * 8 + (*p - '0');
+                p++;
+                digits++;
+            }
+            ch = val & 0xff;
+        } else {
+            return -1;
+        }
+        break;
+    }
+    if (*p) return -1;
+    *out = ch;
+    return 0;
+}
+
+static int xargs_apply_opt(xargs_ctx *x, char opt, const char *val) {
+    long v = 0;
+    switch (opt) {
+    case '0': x->raw_mode = 1; x->delim = 0; return 0;
+    case 'r': x->run_empty = 0; return 0;
+    case 'x': x->exit_on_size = 1; return 0;
+    case 't': x->verbose = 1; return 0;
+    case 'n':
+        if (xargs_num("n", val, 1, &v) < 0) return -1;
+        x->batch = (int)v;
+        return 0;
+    case 'L':
+        if (xargs_num("L", val, 1, &v) < 0) return -1;
+        x->line_max = (int)v;
+        return 0;
+    case 'l':
+        if (!val) val = "1";
+        if (xargs_num("L", val, 1, &v) < 0) return -1;
+        x->line_max = (int)v;
+        return 0;
+    case 'I':
+        if (!val || !*val) {
+            errf("xargs: option requires an argument -- I\n");
+            return -1;
+        }
+        x->repl = val;
+        return 0;
+    case 'i':
+        x->repl = (val && *val) ? val : "{}";
+        return 0;
+    case 'a': x->infile = val; return 0;
+    case 'd': {
+        int d = 0;
+        if (xargs_decode_delim(val, &d) < 0) {
+            errf("xargs: Invalid input delimiter specification %s\n", val ? val : "");
+            return -1;
+        }
+        x->raw_mode = 1;
+        x->delim = d;
+        return 0;
+    }
+    case 'E': x->eof_str = val; return 0;
+    case 'P':
+        if (xargs_num("P", val, 0, &v) < 0) return -1;
+        return 0;
+    case 's':
+        if (xargs_num("s", val, 1, &v) < 0) return -1;
+        x->max_chars = v > XARGS_MAX_LINE ? XARGS_MAX_LINE : (int)v;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+static int xargs_parse_opts(xargs_ctx *x, int argc, char **argv, int *first_operand) {
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -193,207 +518,162 @@ int applet_xargs(int argc, char **argv) {
             i++;
             break;
         }
-        if (strncmp(a, "-n", 2) == 0) {
-            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
-            if (!v) {
-                errf("xargs: option requires an argument -- 'n'\n");
-                return 2;
+        if (a[0] != '-' || !a[1]) break;
+        if (a[1] == '-') {
+            const char *name = a + 2;
+            const char *eq = strchr(name, '=');
+            size_t nlen = eq ? (size_t)(eq - name) : strlen(name);
+            const char *val = eq ? eq + 1 : NULL;
+            #define XLONG(s) (nlen == strlen(s) && strncmp(name, s, nlen) == 0)
+            if (XLONG("null")) {
+                if (val) { errf("xargs: option '--null' doesn't allow an argument\n"); return 1; }
+                if (xargs_apply_opt(x, '0', NULL) < 0) return 1;
+            } else if (XLONG("no-run-if-empty")) {
+                if (val) { errf("xargs: option '--no-run-if-empty' doesn't allow an argument\n"); return 1; }
+                xargs_apply_opt(x, 'r', NULL);
+            } else if (XLONG("verbose")) {
+                if (val) { errf("xargs: option '--verbose' doesn't allow an argument\n"); return 1; }
+                xargs_apply_opt(x, 't', NULL);
+            } else if (XLONG("exit")) {
+                if (val) { errf("xargs: option '--exit' doesn't allow an argument\n"); return 1; }
+                xargs_apply_opt(x, 'x', NULL);
+            } else if (XLONG("max-args") || XLONG("max-lines") || XLONG("max-procs") ||
+                       XLONG("max-chars") || XLONG("arg-file") || XLONG("delimiter") ||
+                       XLONG("eof") || XLONG("replace")) {
+                char opt = 0;
+                if (XLONG("max-args")) opt = 'n';
+                else if (XLONG("max-lines")) { opt = 'L'; if (!val) val = "1"; }
+                else if (XLONG("max-procs")) opt = 'P';
+                else if (XLONG("max-chars")) opt = 's';
+                else if (XLONG("arg-file")) opt = 'a';
+                else if (XLONG("delimiter")) opt = 'd';
+                else if (XLONG("eof")) opt = 'E';
+                else if (XLONG("replace")) { opt = 'I'; if (!val) val = "{}"; }
+                if (!val) {
+                    if (opt == 'I' && XLONG("replace")) val = "{}";
+                    else if (i + 1 < argc) val = argv[++i];
+                    else {
+                        errf("xargs: option '--%s' requires an argument\n", name);
+                        return 1;
+                    }
+                }
+                if (xargs_apply_opt(x, opt, val) < 0) return 1;
+            } else {
+                errf("xargs: unknown option -- %.*s\n", (int)nlen, name);
+                return 1;
             }
-            batch = atoi(v);
-            if (batch <= 0) {
-                errf("xargs: invalid number '%s'\n", v);
-                return 2;
-            }
+            #undef XLONG
             continue;
         }
-        if (strncmp(a, "-L", 2) == 0 || strncmp(a, "-l", 2) == 0) {
-            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : "1");
-            line_max = atoi(v);
-            if (line_max <= 0) {
-                errf("xargs: invalid number '%s'\n", v);
-                return 2;
+        for (int p = 1; a[p];) {
+            char c = a[p];
+            if (c == '0' || c == 'r' || c == 'x' || c == 't') {
+                xargs_apply_opt(x, c, NULL);
+                p++;
+                continue;
             }
-            continue;
-        }
-        if (strncmp(a, "-I", 2) == 0) {
-            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
-            if (!v || !*v) {
-                errf("xargs: option requires an argument -- 'I'\n");
-                return 2;
-            }
-            repl = v;
-            continue;
-        }
-        if (a[0] == '-' && a[1] == 'i') {
-            repl = a[2] ? a + 2 : "{}";
-            continue;
-        }
-        if (strcmp(a, "-0") == 0 || strcmp(a, "--null") == 0) {
-            nul = 1;
-            continue;
-        }
-        if (strncmp(a, "-E", 2) == 0) {
-            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
-            if (!v) {
-                errf("xargs: option requires an argument -- 'E'\n");
-                return 2;
-            }
-            eof_str = v;
-            continue;
-        }
-        if (strncmp(a, "-d", 2) == 0) {
-            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
-            if (!v || !*v) {
-                errf("xargs: option requires an argument -- 'd'\n");
-                return 2;
-            }
-            int d = xargs_decode_delim(v);
-            if (d < 0) {
-                errf("xargs: multi-character delimiter '%s'\n", v);
-                return 2;
-            }
-            delim = d;
-            if (delim == 0) nul = 1; /* -d '\0' 等价于按 NUL 切分 */
-            continue;
-        }
-        if (strcmp(a, "-r") == 0 || strcmp(a, "--no-run-if-empty") == 0) {
-            run_empty = 0;
-            continue;
-        }
-        if (strncmp(a, "-a", 2) == 0) {
-            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
-            if (!v) {
-                errf("xargs: option requires an argument -- 'a'\n");
-                return 2;
-            }
-            infile = v;
-            continue;
-        }
-        if (strncmp(a, "-P", 2) == 0 || strcmp(a, "--max-procs") == 0) {
-            /* 接受 -P：本实现串行执行，输出顺序与 GNU 的并行版本一致（GNU 本身
-               也不保证并行时的输出顺序），参数只做合法性检查 */
-            const char *v;
-            if (a[1] == '-') v = (i + 1 < argc) ? argv[++i] : NULL;
-            else v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
-            if (!v) {
-                errf("xargs: option requires an argument -- 'P'\n");
-                return 2;
-            }
-            if (atoi(v) < 0) {
-                errf("xargs: value for -P should be >= 0\n");
-                return 2;
-            }
-            continue;
-        }
-        if (a[0] == '-' && a[1]) {
-            errf("xargs: invalid option -- '%c'\n", a[1]);
-            return 2;
-        }
-        break;
-    }
-
-    strvec base, items;
-    sv_init(&base);
-    sv_init(&items);
-    if (i < argc) {
-        for (int k = i; k < argc; k++) sv_push(&base, argv[k]);
-    } else {
-        sv_push(&base, "echo");
-    }
-
-    strbuf in;
-    sb_init(&in);
-    if (infile) {
-        size_t n = 0;
-        char *data = read_file_all("xargs", infile, &n);
-        if (!data) {
-            sv_free(&base);
-            sv_free(&items);
-            return 1;
-        }
-        sb_add(&in, data, n);
-        xfree(data);
-    } else if (read_stdin_all(&in) < 0) {
-        sb_free(&in);
-        sv_free(&base);
-        sv_free(&items);
-        return 1;
-    }
-    if (repl) xargs_split_lines(in.data ? in.data : "", in.len, &items);
-    else xargs_split(in.data ? in.data : "", in.len, nul, delim, &items);
-    xargs_truncate_eof(&items, eof_str);
-    /* -L：每个命令最多吃 N 行输入（先把词按行分组再执行） */
-    if (line_max > 0 && !repl) {
-        strvec lines;
-        sv_init(&lines);
-        xargs_split_lines(in.data ? in.data : "", in.len, &lines);
-        sb_free(&in);
-        int st_total = 0;
-        for (size_t from = 0; from < lines.count; from += (size_t)line_max) {
-            size_t to = from + (size_t)line_max;
-            if (to > lines.count) to = lines.count;
-            strbuf chunk;
-            sb_init(&chunk);
-            for (size_t k = from; k < to; k++) {
-                if (k > from) sb_addc(&chunk, ' ');
-                sb_adds(&chunk, lines.items[k]);
-            }
-            strvec words;
-            sv_init(&words);
-            xargs_split(chunk.data ? chunk.data : "", chunk.len, nul, delim, &words);
-            xargs_truncate_eof(&words, eof_str);
-            sb_free(&chunk);
-            if (words.count) {
-                int st = xargs_run(&base, &words, 0, words.count);
-                if (st == 127) st_total = 127;
-                else if (st) st_total = 123;
-            }
-            sv_free(&words);
-        }
-        if (lines.count == 0 && run_empty) st_total = xargs_run(&base, &items, 0, 0);
-        sv_free(&lines);
-        sv_free(&base);
-        sv_free(&items);
-        return st_total;
-    }
-    sb_free(&in);
-
-    int status = 0;
-    if (items.count == 0) {
-        if (run_empty && !repl) status = xargs_run(&base, &items, 0, 0);
-        sv_free(&base);
-        sv_free(&items);
-        return status;
-    }
-    if (repl) {
-        for (size_t k = 0; k < items.count; k++) {
-            int st = xargs_run_repl(&base, repl, items.items[k]);
-            if (st == 127) {
-                status = 127;
+            if (c == 'l' || c == 'i') {
+                const char *val = a[p + 1] ? a + p + 1 : NULL;
+                if (xargs_apply_opt(x, c, val) < 0) return 1;
                 break;
             }
-            if (st) status = 123;
+            if (strchr("nLIadEPs", c)) {
+                const char *val = NULL;
+                if (a[p + 1]) val = a + p + 1;
+                else if (i + 1 < argc) val = argv[++i];
+                else {
+                    errf("xargs: option requires an argument -- %c\n", c);
+                    return 1;
+                }
+                if (xargs_apply_opt(x, c, val) < 0) return 1;
+                break;
+            }
+            errf("xargs: unknown option -- %c\n", c);
+            return 1;
         }
-        sv_free(&base);
-        sv_free(&items);
-        return status;
     }
-    size_t step = batch ? (size_t)batch : items.count;
-    for (size_t from = 0; from < items.count; from += step) {
-        size_t to = from + step;
-        if (to > items.count) to = items.count;
-        int st = xargs_run(&base, &items, from, to);
-        if (st == 127) {
-            status = 127;
-            break;
-        }
-        if (st) status = 123;
-    }
-    sv_free(&base);
-    sv_free(&items);
-    return status;
+    *first_operand = i;
+    return 0;
 }
 
+/* xargs — 由输入流构造命令行，逐项/逐批实时执行。
+ * 用法：xargs [-0] [-d C] [-n N|-L N|-I 串] [-s N] [-E 串] [-r] [-a 文件] 命令...
+ * 要点：默认按空白分词并处理引号与反斜杠；默认每批不超过 Windows 安全命令行长度；
+ *       -n/-L/-I 到达边界即刻执行，不等待 EOF，内存与输入规模无关。
+ */
+int applet_xargs(int argc, char **argv) {
+    xargs_ctx x;
+    memset(&x, 0, sizeof x);
+    x.max_chars = XARGS_MAX_LINE;
+    x.run_empty = 1;
+    sv_init(&x.base);
+    sb_init(&x.base_line);
+    sb_init(&x.cmd);
+    sb_init(&x.line_chunk);
+    int first = 1;
+    if (xargs_parse_opts(&x, argc, argv, &first) != 0) {
+        sv_free(&x.base);
+        sb_free(&x.base_line);
+        sb_free(&x.cmd);
+        sb_free(&x.line_chunk);
+        return 1;
+    }
+    if (first < argc) {
+        for (int k = first; k < argc; k++) sv_push(&x.base, argv[k]);
+    } else {
+        sv_push(&x.base, "echo");
+    }
+    if (x.repl) {
+        x.line_max = 0;
+        x.batch = 0;
+    } else if (x.line_max > 0) {
+        x.batch = 0;
+    }
+    if (x.raw_mode) x.eof_str = NULL; /* -E 对 -0/-d 无效（GNU 行为） */
+    sb_reset(&x.base_line);
+    for (size_t i = 0; i < x.base.count; i++) {
+        if (i) sb_addc(&x.base_line, ' ');
+        sh_quote(&x.base_line, x.base.items[i]);
+    }
+    if (x.max_chars > 0 && x.base_line.len > (size_t)x.max_chars) {
+        errf("xargs: cannot fit single argument within argument list size limit\n");
+        sv_free(&x.base);
+        sb_free(&x.base_line);
+        sb_free(&x.cmd);
+        sb_free(&x.line_chunk);
+        return 1;
+    }
+    xargs_reset_cmd(&x);
+    xr_reader r;
+    memset(&r, 0, sizeof r);
+    if (x.infile && strcmp(x.infile, "-") != 0) {
+        if (fs_open_read(x.infile, &r.h) < 0) {
+            errf("xargs: %s: %s\n", x.infile, ws_strerror());
+            sv_free(&x.base);
+            sb_free(&x.base_line);
+            sb_free(&x.cmd);
+            sb_free(&x.line_chunk);
+            return 1;
+        }
+        r.own = 1;
+        r.name = x.infile;
+    } else {
+        r.h = ws_io->in;
+        r.own = 0;
+        r.name = x.infile ? x.infile : "-";
+    }
+    if (x.repl || x.line_max > 0) xargs_run_line_mode(&x, &r);
+    else if (x.raw_mode) xargs_run_record_mode(&x, &r);
+    else xargs_run_default_mode(&x, &r);
+    if (r.own && r.h) fs_close(r.h);
+    xargs_finish(&x);
+    int status = x.status;
+    sv_free(&x.base);
+    sb_free(&x.base_line);
+    sb_free(&x.cmd);
+    sb_free(&x.line_chunk);
+    return status;
+}
 /* ------------------------------------------------------------------ paste / comm shared record readers */
 
 static int read_nul_record(text_reader *r, strbuf *line) {
