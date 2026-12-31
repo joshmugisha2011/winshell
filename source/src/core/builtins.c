@@ -1097,12 +1097,135 @@ static void saved_apply_attrs(var_saved *sv, int attrs) {
     }
 }
 
+/* `declare -g` 的全局视角条目：名字被局部快照遮住时读快照，否则读变量表。
+   解析引用时沿全局 nameref 链前进，避免把 -g 的写入落到局部遮蔽变量上。 */
+typedef struct {
+    var_saved *sv;
+    var *v;
+    int had;
+    int is_ref;
+    const char *ref_value;
+    char name[VAR_NAME_MAX];
+} gdecl_target;
+
+static var *find_visible_var(shell *sh, const char *name) {
+    for (size_t i = 0; i < sh->vars.count; i++) {
+        var *v = sh->vars.items[i];
+        if (v && strcmp(astr_cstr(v->name), name) == 0) return v;
+    }
+    return NULL;
+}
+
+static void gdecl_target_at(shell *sh, const char *name, gdecl_target *t) {
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name ? name : "");
+    var_saved *sv = outermost_frame_snapshot(sh, t->name);
+    if (sv) {
+        t->sv = sv;
+        t->had = sv->had;
+        t->is_ref = sv->had && sv->nameref;
+        t->ref_value = sv->value ? astr_cstr(sv->value) : "";
+        return;
+    }
+    var *v = find_visible_var(sh, t->name);
+    if (v) {
+        t->v = v;
+        t->had = 1;
+        t->is_ref = v->nameref;
+        t->ref_value = v->value ? astr_cstr(v->value) : "";
+    }
+}
+
+/* 返回 0 得到最终目标条目，返回 1 表示停在空 nameref，负数表示出错。 */
+static int gdecl_resolve(shell *sh, const char *name, gdecl_target *out) {
+    if (!name || !*name || strlen(name) >= VAR_NAME_MAX) return VAR_ERR_REF;
+    char cur[VAR_NAME_MAX];
+    strcpy(cur, name);
+    char seen[32][VAR_NAME_MAX];
+    int nseen = 0;
+    for (int depth = 0; depth < 32; depth++) {
+        gdecl_target t;
+        gdecl_target_at(sh, cur, &t);
+        if (!t.had || !t.is_ref) {
+            *out = t;
+            return 0;
+        }
+        if (!t.ref_value || !*t.ref_value) {
+            *out = t;
+            return 1;
+        }
+        for (int i = 0; i < nseen; i++)
+            if (strcmp(seen[i], cur) == 0) return VAR_ERR_CIRCULAR;
+        if (nseen >= 32 || strlen(t.ref_value) >= sizeof cur) return VAR_ERR_CIRCULAR;
+        strcpy(seen[nseen++], cur);
+        strcpy(cur, t.ref_value);
+    }
+    return VAR_ERR_CIRCULAR;
+}
+
+static int var_fields_attrs(int exported, int readonly, int nameref, int integer,
+                            int lower, int upper, int trace, int array) {
+    int f = 0;
+    if (exported) f |= VAR_F_EXPORTED;
+    if (readonly) f |= VAR_F_READONLY;
+    if (nameref) f |= VAR_F_NAMEREF;
+    if (integer) f |= VAR_F_INTEGER;
+    if (lower) f |= VAR_F_LOWER;
+    if (upper) f |= VAR_F_UPPER;
+    if (trace) f |= VAR_F_TRACE;
+    if (array == 2) f |= VAR_F_ASSOC;
+    else if (array == 1) f |= VAR_F_INDEXED;
+    return f;
+}
+
+/* 供 declare -g 在求值前取全局目标已有属性（如整数/大小写），不受局部遮蔽干扰。 */
+static int global_declare_attr_flags(shell *sh, const char *name) {
+    gdecl_target t;
+    int rc = gdecl_resolve(sh, name, &t);
+    if (rc != 0 || !t.had) return 0;
+    if (t.sv)
+        return var_fields_attrs(t.sv->exported, t.sv->readonly, 0, t.sv->integer,
+                                t.sv->lower, t.sv->upper, t.sv->trace, t.sv->array) &
+               ~VAR_F_NAMEREF;
+    if (t.v)
+        return var_fields_attrs(t.v->exported, t.v->readonly, 0, t.v->integer,
+                                t.v->lower, t.v->upper, t.v->trace, t.v->array) &
+               ~VAR_F_NAMEREF;
+    return 0;
+}
+
+static int saved_declare_apply(var_saved *sv, const char *value, int has_value, int attrs) {
+    if (sv->had && sv->readonly) {
+        if (has_value) return VAR_ERR_READONLY;
+        if ((attrs & VAR_F_EXPORTED) && !sv->exported) return VAR_ERR_READONLY;
+        return VAR_OK;
+    }
+    if (!sv->had) {
+        sv->had = 1;
+        astr_set(&sv->value, has_value ? (value ? value : "") : NULL);
+        sv->exported = 0;
+        sv->readonly = 0;
+        sv->nameref = 0;
+        sv->integer = 0;
+        sv->lower = 0;
+        sv->upper = 0;
+        sv->trace = 0;
+        sv->array = 0;
+        sv->array_init = 0;
+        saved_apply_attrs(sv, attrs);
+        return VAR_OK;
+    }
+    if (has_value) astr_set(&sv->value, value ? value : "");
+    saved_apply_attrs(sv, attrs);
+    return VAR_OK;
+}
+
 static int global_declare_apply(shell *sh, const char *name, const char *value,
                                 int has_value, int attrs) {
-    var_saved *sv = outermost_frame_snapshot(sh, name);
-    if (!sv) return var_declare(&sh->vars, name, value, has_value, attrs);
     int want_ref = (attrs & VAR_F_NAMEREF) != 0;
     if (want_ref) {
+        var_saved *sv = outermost_frame_snapshot(sh, name);
+        if (!sv) return var_declare(&sh->vars, name, value, has_value, attrs);
         if (sv->had && sv->readonly) {
             if (!has_value && sv->nameref) return VAR_OK;
             return VAR_ERR_READONLY;
@@ -1127,36 +1250,21 @@ static int global_declare_apply(shell *sh, const char *name, const char *value,
         saved_apply_attrs(sv, attrs);
         return VAR_OK;
     }
-    if (sv->had && sv->readonly) {
-        if (has_value) return VAR_ERR_READONLY;
-        if ((attrs & VAR_F_EXPORTED) && !sv->exported) return VAR_ERR_READONLY;
-        return VAR_OK;
+    gdecl_target t;
+    int rc = gdecl_resolve(sh, name, &t);
+    if (rc < 0) return rc;
+    if (rc == 1) {
+        /* 空 nameref：带值声明报引用错误；无值声明只作用在引用条目自身。 */
+        if (has_value) return VAR_ERR_REF;
+        if (t.sv) {
+            if (t.sv->had && t.sv->readonly) return VAR_ERR_READONLY;
+            saved_apply_attrs(t.sv, attrs);
+            return VAR_OK;
+        }
+        return var_declare(&sh->vars, t.name, NULL, 0, attrs);
     }
-    if (sv->had && sv->nameref) {
-        /* 被局部变量遮住的全局 nameref：这里无法安全地沿目标链解析，只拒绝
-           可能误改引用目标名的带值声明；属性声明仍可叠加。 */
-        if (has_value) return VAR_ERR_CIRCULAR;
-        saved_apply_attrs(sv, attrs);
-        return VAR_OK;
-    }
-    if (!sv->had) {
-        sv->had = 1;
-        astr_set(&sv->value, has_value ? (value ? value : "") : NULL);
-        sv->exported = 0;
-        sv->readonly = 0;
-        sv->nameref = 0;
-        sv->integer = 0;
-        sv->lower = 0;
-        sv->upper = 0;
-        sv->trace = 0;
-        sv->array = 0;
-        sv->array_init = 0;
-        saved_apply_attrs(sv, attrs);
-        return VAR_OK;
-    }
-    if (has_value) astr_set(&sv->value, value ? value : "");
-    saved_apply_attrs(sv, attrs);
-    return VAR_OK;
+    if (t.sv) return saved_declare_apply(t.sv, value, has_value, attrs);
+    return var_declare(&sh->vars, t.name, value, has_value, attrs);
 }
 
 static int print_frame_locals(shell *sh, const char *cmd) {
@@ -1423,11 +1531,18 @@ static int declare_common(shell *sh, int argc, char **argv, int mode, const char
         char *norm = NULL;
         const char *use_val = value;
         if (has_value && !(attrs & VAR_F_NAMEREF)) {
-            int local_scope = (mode == DECL_LOCAL) ||
-                              (mode == DECL_DECLARE && sh->nframes > 0 && !global_opt);
-            int fresh_local = local_scope && !frame_has_local(sh, name);
-            int prc = shell_prepare_value(sh, name, value, attrs, 0,
+            int prc;
+            if (mode == DECL_DECLARE && global_opt) {
+                /* -g 的值转换按全局目标已有属性（整数/大小写）进行，不被局部遮蔽影响。 */
+                int gflags = global_declare_attr_flags(sh, name);
+                prc = shell_prepare_value(sh, name, value, attrs | gflags, 0, 0, &norm);
+            } else {
+                int local_scope = (mode == DECL_LOCAL) ||
+                                  (mode == DECL_DECLARE && sh->nframes > 0 && !global_opt);
+                int fresh_local = local_scope && !frame_has_local(sh, name);
+                prc = shell_prepare_value(sh, name, value, attrs, 0,
                                           fresh_local ? 0 : 1, &norm);
+            }
             if (prc < 0) {
                 builtin_var_error(cmd, name, prc);
                 builtin_arith_fatal(sh, prc);

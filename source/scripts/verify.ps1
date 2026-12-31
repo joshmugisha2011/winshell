@@ -317,6 +317,14 @@ if ($LASTEXITCODE -ne 0 -or ($awkCoprocEofOut -replace "`r`n", "`n") -ne "x=hell
     throw "awk |& coprocess EOF regression failed: exit=$LASTEXITCODE output=$awkCoprocEofOut"
 }
 
+Write-Host '[verify] declare -g on shadowed global namerefs (1.3.13)' -ForegroundColor Cyan
+$gDeclareCmd = 'x=global; declare -n ref=x; f(){ local x=local; declare -g ref=new; echo "in:$x/$ref"; }; f; echo "out:$x/$ref"; x=global; declare -n ref2=x; f(){ local ref2=localref; declare -g ref2=new; echo "in:$ref2"; }; f; echo "out:$x/$ref2"; declare -n ref3=missing3; f(){ local missing3=local; declare -g ref3=new; echo "in:$missing3"; }; f; echo "out:$missing3/$ref3"; declare -i ix=1; declare -n iref=ix; f(){ local ix=2; declare -g iref=3+4; echo "in:$ix"; }; f; echo "out:$ix/$iref"; x=regular; f(){ local x=local; declare -g x=new; echo "in:$x"; }; f; echo "out:$x"'
+$gDeclareOut = (& $shell -c $gDeclareCmd 2>&1 | Out-String).Trim()
+$gDeclareExpected = @('in:local/local','out:new/new','in:localref','out:new/new','in:local','out:new/new','in:2','out:7/7','in:local','out:new') -join "`n"
+if ($LASTEXITCODE -ne 0 -or ($gDeclareOut -replace "`r`n", "`n") -ne $gDeclareExpected) {
+    throw "declare -g shadowed nameref regression failed: exit=$LASTEXITCODE output=$gDeclareOut"
+}
+
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }
