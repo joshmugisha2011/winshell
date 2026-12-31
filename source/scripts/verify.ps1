@@ -528,6 +528,101 @@ foreach ($bad in @('nl -b x', 'nl -q', 'nl -w 0', 'nl -n xx', 'expand -q', 'unex
         throw "strict option check failed for [$bad]: exit=$LASTEXITCODE output=$badOut"
     }
 }
+Write-Host '[verify] paste/comm streaming and sort semantics fixes (1.3.18)' -ForegroundColor Cyan
+$sp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_sp_$PID")
+[IO.Directory]::CreateDirectory($sp) | Out-Null
+$vP1 = [IO.Path]::Combine($sp, 'p1.txt'); $vP2 = [IO.Path]::Combine($sp, 'p2.txt')
+$vP3 = [IO.Path]::Combine($sp, 'p3.txt'); $vC1 = [IO.Path]::Combine($sp, 'c1.txt')
+$vC2 = [IO.Path]::Combine($sp, 'c2.txt'); $vLead = [IO.Path]::Combine($sp, 'lead.txt')
+$vOff = [IO.Path]::Combine($sp, 'off.txt'); $vUns = [IO.Path]::Combine($sp, 'uns.txt')
+$vZ1 = [IO.Path]::Combine($sp, 'z1.bin'); $vZ2 = [IO.Path]::Combine($sp, 'z2.bin')
+$vScript = [IO.Path]::Combine($sp, 'run.sh'); $vOutTxt = [IO.Path]::Combine($sp, 'out_sort.txt')
+try {
+    [IO.File]::WriteAllText($vP1, "a1`na2`n`na4", (New-Object Text.UTF8Encoding($false))) | Out-Null
+    [IO.File]::WriteAllText($vP2, "b1`nb2`n", (New-Object Text.UTF8Encoding($false))) | Out-Null
+    [IO.File]::WriteAllText($vP3, "c1", (New-Object Text.UTF8Encoding($false))) | Out-Null
+    [IO.File]::WriteAllText($vC1, "a`nb`nd`nd`n", (New-Object Text.UTF8Encoding($false))) | Out-Null
+    [IO.File]::WriteAllText($vC2, "b`nc`nd`ne`n", (New-Object Text.UTF8Encoding($false))) | Out-Null
+    [IO.File]::WriteAllText($vLead, "  b`n a`n   a`n", (New-Object Text.UTF8Encoding($false))) | Out-Null
+    [IO.File]::WriteAllText($vOff, "x:az:9`ny:za:8`nz:a:7`nw::6`n", (New-Object Text.UTF8Encoding($false))) | Out-Null
+    [IO.File]::WriteAllText($vUns, "b`na`n", (New-Object Text.UTF8Encoding($false))) | Out-Null
+    [IO.File]::WriteAllText($vZ1, "a`0b`0d`0d`0", (New-Object Text.UTF8Encoding($false))) | Out-Null
+    [IO.File]::WriteAllText($vZ2, "b`0c`0d`0e`0", (New-Object Text.UTF8Encoding($false))) | Out-Null
+    $cmdLines = @(
+        'paste "@P1@" "@P2@" "@P3@"',
+        "echo '---'",
+        "paste -s -d ',;' `"@P1@`" `"@P2@`"",
+        "echo '---'",
+        "printf 'a\nb\nc\nd\n' | paste -s - - | od -An -tx1 | tr -d ' \n'",
+        'echo ""',
+        "echo '---'",
+        "printf 'a\nb\nc\nd\n' | paste - - | od -An -tx1 | tr -d ' \n'",
+        'echo ""',
+        "echo '---'",
+        'comm "@C1@" "@C2@"',
+        "echo '---'",
+        'comm --total -123 "@C1@" "@C2@"',
+        "echo '---'",
+        'comm --output-delimiter=XY -3 "@C1@" "@C2@"',
+        "echo '---'",
+        "comm -z `"@Z1@`" `"@Z2@`" | od -An -tx1 | tr -d ' \n'",
+        'echo ""',
+        "echo '---'",
+        'sort -k1,1 "@LEAD@"',
+        "echo '---'",
+        'sort -t: -k2.2,2.2 "@OFF@"',
+        "echo '---'",
+        'sort -t: -k2.2,2.2n "@OFF@"',
+        "echo '---'",
+        "printf '+2\n-1\n' | sort -n",
+        "echo '---'",
+        "printf '100000000000000000000\n99999999999999999999\n' | sort -n",
+        "echo '---'",
+        "printf 'abc\nNaN\n-inf\n-3\n' | sort -g"
+    )
+    $cmd = $cmdLines -join "`n"
+    $cmd = $cmd.Replace('@P1@', ($vP1 -replace '\\', '/')).Replace('@P2@', ($vP2 -replace '\\', '/')).Replace('@P3@', ($vP3 -replace '\\', '/')).Replace('@C1@', ($vC1 -replace '\\', '/')).Replace('@C2@', ($vC2 -replace '\\', '/')).Replace('@LEAD@', ($vLead -replace '\\', '/')).Replace('@OFF@', ($vOff -replace '\\', '/')).Replace('@Z1@', ($vZ1 -replace '\\', '/')).Replace('@Z2@', ($vZ2 -replace '\\', '/'))
+    [IO.File]::WriteAllText($vScript, $cmd, (New-Object Text.UTF8Encoding($false)))
+    $out = (& $shell $vScript 2>&1 | Out-String).TrimEnd()
+    $expected = @(
+        "a1`tb1`tc1", "a2`tb2`t", "`t`t", "a4`t`t",
+        '---', 'a1,a2;,a4', 'b1,b2',
+        '---', '610962096309640a0a',
+        '---', '6109620a6309640a',
+        '---', 'a', "`t`tb", "`tc", "`t`td", 'd', "`te",
+        '---', "2`t2`t2`ttotal",
+        '---', 'a', 'XYc', 'd', 'XYe',
+        '---', '610009096200096300090964006400096500',
+        '---', '   a', '  b', ' a',
+        '---', 'w::6', 'z:a:7', 'y:za:8', 'x:az:9',
+        '---', 'x:az:9', 'y:za:8', 'z:a:7', 'w::6',
+        '---', '-1', '+2',
+        '---', '99999999999999999999', '100000000000000000000',
+        '---', 'abc', 'NaN', '-inf', '-3'
+    ) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or ($out -replace "`r`n", "`n") -ne $expected) {
+        throw "paste/comm/sort regression failed: exit=$LASTEXITCODE output=$out"
+    }
+    foreach ($bad in @("sort -t '::' `"$vOff`"", "sort -t '' `"$vOff`"", "sort -c `"$vC1`" `"$vC2`"", "sort -c -o `"$vOutTxt`" `"$vC1`"", "sort -k0 `"$vOff`"", "sort -k2, `"$vOff`"", 'paste -q')) {
+        $badOut = (& $shell -c $bad 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 2 -and $bad -ne 'paste -q') {
+            throw "sort strict option check failed for [$bad]: exit=$LASTEXITCODE output=$badOut"
+        }
+        if ($bad -eq 'paste -q' -and $LASTEXITCODE -ne 1) {
+            throw "paste strict option check failed: exit=$LASTEXITCODE output=$badOut"
+        }
+    }
+    $co = (& $shell -c "comm --check-order `"$vUns`" `"$vUns`"" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 1 -or $co -notmatch 'file 1 is not in sorted order') {
+        throw "comm --check-order regression failed: exit=$LASTEXITCODE output=$co"
+    }
+    $cm = & $shell -c "comm `"$sp\missing_xyz`" `"$vC2`"" 2>$null
+    if ($LASTEXITCODE -ne 1 -or ($cm -join '').Length -ne 0) {
+        throw "comm missing-file regression failed: exit=$LASTEXITCODE output=$cm"
+    }
+} finally {
+    Remove-Item -LiteralPath $sp -Recurse -Force -ErrorAction SilentlyContinue
+}
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

@@ -32,7 +32,7 @@ WinShell 走第三条路：**原生 Win32 进程，自己实现 shell 的解析�
 
 ## 30 秒上手
 
-1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.17-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
+1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.18-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
 2. 打开一个新终端，输入 `winshell`；也可以在 `Win+R` 里输入 `WinShell`，或在 Windows Terminal 的配置文件列表里选择 WinShell；
 3. 试试这些：
 
@@ -70,7 +70,7 @@ minesweeper -r 6 -c 6 -m 5
 | **关于、彩蛋与小游戏** | `about` 打印版本、作者、协议、仓库与实时的命令数量；`fortune` 随机打印内置中英文短句（`-i` 指定编号、`-l` 列出全部）；`cowsay` 把文字或标准输入放进对话气泡，按 UTF-8 显示宽度自动折行（`fortune \| cowsay` 一键组合）；`guess`（猜数字）、`rps`（石头剪刀布）、`tictactoe`（井字棋）、`minesweeper`（扫雷）是四个纯内置小游戏，支持 `-s 种子` 复现，不联网、不读写文件 |
 | **48 个内建** | `cd` `export` `declare` `readonly` `read` `test` `eval` `source` `jobs` 等，语义按 POSIX，清单用 `help` 查看 |
 | **完整语法** | 引号与转义、`${v:-x}` 系列、`$(...)`、`$((...))`、`<<` / `<<-` / `<<<`、`&&` `\|\|`、`if` `for` `while` `case`、函数与 `local`、变量属性（`declare`/`typeset`/`readonly`、`-i` 整数/算术、`-l`/`-u` 大小写、`-t` trace、`-a` 索引数组、`-A` 关联数组、只读、导出与 nameref 引用、`+n/+x/+i/+l/+u/+t` 清除与解除引用属性、`+a/+A` 数组属性清除规则、`declare -f/-F` 函数查看、`export -n` 取消导出、`export -f` / `declare -fx` 函数导出与环境导入、数组基名标量取 `a[0]`、`declare -g` 穿透局部遮蔽按全局 nameref 链写全局目标）、完整数组语义（`declare/local -a/-A arr=(...)`、显式下标复合赋值 `a=([2]=two [5]=five)` 与自动下标混合、动态下标 / 算术下标、`${!a[@]}` 键枚举、`${a[idx]:=v}` 默认赋值、nameref 数组、关联数组字符串键 `m[k]=v` / `m=([key]=value)` / 键枚举 / 按值查询、空数组基元数据 `declare -a e=()` 与局部数组帧恢复）
-| **文本处理** | `grep` / `sed` / `awk` / `sort` / `cut` / `tr` / `uniq` / `nl` / `fold` / `rev` / `expand` / `unexpand` / `dos2unix` / `unix2dos` / `find` / `xargs` 常用选项齐全；`tr` 按集合1书写顺序映射、支持完整 C locale 字符类与长选项；`uniq`（含 `-w0`、`-D`、`-z`）、`cut`（多文件、严格区间校验）、`fold`、`rev`、`nl`（多文件连续编号、严格选项校验）均为逐行增量流式处理，`expand`/`unexpand` 按 64 KiB 分块流式刷新，`dos2unix`/`unix2dos` 的标准输入也按块流式刷新，可在管道与 `coproc` 中实时往返；`awk` 支持字段、模式、`BEGIN`/`END`、数组、`getline`、输出重定向与自定义函数，以及 `-f/-e`、`ARGV/ARGC`、`ENVIRON`、`system()`、`nextfile`、单字符/段落/多字符与正则 `RS`、`RT`、`sprintf()`、`match()`（含第三参数数组、`RSTART`/`RLENGTH`）、`rand()`/`srand()`、`atan2()`、`SUBSEP` 多维下标、真嵌套数组 `a[i][j]`（含 `length`、`for in`、`in`、`delete`、`split`/`match`、`getline` 与函数数组形参），以及 `cmd \|& getline` / `print \|& cmd` 双向协进程 |
+| **文本处理** | `grep` / `sed` / `awk` / `sort` / `cut` / `tr` / `uniq` / `nl` / `fold` / `rev` / `expand` / `unexpand` / `dos2unix` / `unix2dos` / `find` / `xargs` 常用选项齐全；`tr` 按集合1书写顺序映射、支持完整 C locale 字符类与长选项；`uniq`（含 `-w0`、`-D`、`-z`）、`cut`（多文件、严格区间校验）、`fold`、`rev`、`nl`（多文件连续编号、严格选项校验）、`paste`（多操作数与串行模式）、`comm`（`-z`/`--total`/`--check-order`）均为逐行增量流式处理，`expand`/`unexpand` 按 64 KiB 分块流式刷新，`dos2unix`/`unix2dos` 的标准输入也按块流式刷新，可在管道与 `coproc` 中实时往返；`sort` 支持 `-k F.C` 字符偏移、默认空白字段含前导空白、`-n` 任意精度十进制与 `-g` 通用数值的 GNU 定序、`-t` 单字符/`\0` 校验、`-c/-C` 操作数限制与 `-c -o` 冲突检查；`awk` 支持字段、模式、`BEGIN`/`END`、数组、`getline`、输出重定向与自定义函数，以及 `-f/-e`、`ARGV/ARGC`、`ENVIRON`、`system()`、`nextfile`、单字符/段落/多字符与正则 `RS`、`RT`、`sprintf()`、`match()`（含第三参数数组、`RSTART`/`RLENGTH`）、`rand()`/`srand()`、`atan2()`、`SUBSEP` 多维下标、真嵌套数组 `a[i][j]`（含 `length`、`for in`、`in`、`delete`、`split`/`match`、`getline` 与函数数组形参），以及 `cmd \|& getline` / `print \|& cmd` 双向协进程 |
 | **真实管道** | 段间用匿名管道连接，`yes \| head` 不会互锁；重定向支持 `2>&1`、`&>`、`<>`、`>&$fd`/`<&$fd` 动态描述符目标与 `N>&-` 关闭；进程替换 `<(...)` / `>(...)` 用每进程命名管道流式传输，不落临时文件；`coproc [NAME] 命令` / `coproc [NAME] { 列表; }` 双向协进程提供 `NAME[0]` 读端、`NAME[1]` 写端（描述符 3..15）与 `NAME_PID`，支持 `read -u FD` 与 `wait`/`jobs` |
 | **sudo / su** | 密码交给 Windows 的 `LogonUserW` 校验；`sudo` 令牌 5 分钟，`su` 不过期并进入 root 上下文 |
 | **内存安全** | 自研引用计数运行时（ARC）+ 三档检测：记账、毒化隔离区、保护页 |
@@ -156,7 +156,7 @@ cd source
 # 主程序与守护进程 -> build\winshell.exe, build\winshelld.exe
 pwsh -NoProfile -File .\build.ps1
 
-# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.17-setup.exe
+# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.18-setup.exe
 pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 
 # 或直接调 cargo（源码路径须为纯 ASCII；中文路径下请用上面的 build-menu.ps1，
@@ -164,7 +164,7 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 cd installer
 cargo build --release --locked
 
-# 说明书 -> build\winshell-manual-1.3.17.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
+# 说明书 -> build\winshell-manual-1.3.18.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
 # 手动编译时至少要跑两遍；若日志仍提示 Rerun，再补一遍
 cd ..\tex\manual
 xelatex -interaction=nonstopmode winshell-manual.tex

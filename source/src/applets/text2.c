@@ -22,22 +22,25 @@
    主键、次键……；全局选项（-n/-r/...）对所有键生效。 */
 typedef struct {
     int start, end;
+    int start_char, end_char; /* 字段内字符偏移（1 起；0 表示未指定） */
     int has_mods; /* 显式写了键修饰符时覆盖全部全局排序选项，与 GNU 一致 */
-    int numeric, reverse, fold, human, month, version, ignore_blanks;
+    int numeric, general, reverse, fold, human, month, version, ignore_blanks;
 } sortkey;
 
 typedef struct {
     char *line;
     char **keys;
     double *nums;
+    unsigned char *gclass; /* -g：0=解析失败 1=NaN 2=数值 */
     size_t idx; /* -s：相等的行保持输入顺序 */
 } sortrec;
 
-static int sort_numeric, sort_reverse, sort_fold, sort_human, sort_stable;
+static int sort_numeric, sort_general, sort_reverse, sort_fold, sort_human, sort_stable;
 static int sort_month, sort_version, sort_zero, sort_ignore_blanks;
 static sortkey sort_keys[SORT_MAX_KEYS];
 static int sort_nkeys;
 static char sort_sep;
+static int sort_has_sep;
 
 /* -h：带 K/M/G/T/P/E 单位的数值，与 sort -n 共用比较路径 */
 static double human_value(const char *s) {
@@ -68,66 +71,79 @@ static void split_nul(const char *data, size_t len, strvec *out) {
     }
 }
 
-/* field selection for -k, honouring -t; without -t a field is a run of
-   non-blanks followed by blanks, like GNU sort's default */
+/* 找到字段 field 的起止指针（默认空白分隔时字段是非空白 token）。 */
+static void sort_field_bounds(const char *line, int field, const char **fs, const char **fe) {
+    const char *end = line + strlen(line);
+    const char *p = line;
+    if (field < 1) { *fs = *fe = end; return; }
+    if (sort_has_sep) {
+        if (sort_sep == '\0') {
+            if (field == 1) { *fs = line; *fe = end; }
+            else { *fs = *fe = end; }
+            return;
+        }
+        for (int f = 1; f < field; f++) {
+            const char *sep = strchr(p, sort_sep);
+            if (!sep) { *fs = *fe = end; return; }
+            p = sep + 1;
+        }
+        *fs = p;
+        const char *sep = strchr(p, sort_sep);
+        *fe = sep ? sep : end;
+    } else {
+        /* GNU 默认空白分隔：字段包含前导空白；字段间以非空白→空白为界，
+           行尾剩余的空白段本身也算下一个字段（与 sort --debug 一致）。 */
+        for (int f = 1; f < field; f++) {
+            if (!*p) { *fs = *fe = end; return; }
+            while (*p && isspace((unsigned char)*p)) p++;
+            while (*p && !isspace((unsigned char)*p)) p++;
+        }
+        if (!*p) { *fs = *fe = end; return; }
+        *fs = p;
+        while (*p && isspace((unsigned char)*p)) p++;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        *fe = p;
+    }
+}
+
+/* field selection for -k, honouring -t, character offsets and -b */
 static char *sort_key_dup_for(const char *line, const sortkey *k) {
     int ignore = k->has_mods ? k->ignore_blanks : sort_ignore_blanks;
     int start = k->start > 0 ? k->start : 1;
-    if (start <= 1 && k->end == 0) {
+    int sc = k->start_char > 0 ? k->start_char : 1;
+    const char *line_end = line + strlen(line);
+    if (start <= 1 && k->end == 0 && sc <= 1) {
         const char *s = line;
-        if (ignore && !sort_sep)
+        if (ignore && !sort_has_sep)
             while (*s && isspace((unsigned char)*s)) s++;
         return xstrdup(s);
     }
-    const char *p = line;
-    /* 默认空白分隔时，字段前的空白不属于字段，第一个字段从第一个非空白开始 */
-    if (!sort_sep)
-        while (*p && isspace((unsigned char)*p)) p++;
-    int field = 1;
-    while (*p && field < start) {
-        if (sort_sep) {
-            while (*p && *p != sort_sep) p++;
-            if (*p == sort_sep) {
-                p++;
-                field++;
-            }
-        } else {
-            while (*p && !isspace((unsigned char)*p)) p++;
-            while (*p && isspace((unsigned char)*p)) p++;
-            field++;
-        }
+    const char *sf, *se;
+    sort_field_bounds(line, start, &sf, &se);
+    (void)se;
+    const char *ks;
+    if (sc > 1) {
+        /* GNU 的字符偏移不截断在字段末尾：越界后继续沿整行数到分隔符/后续字段 */
+        const char *p = sf + (size_t)(sc - 1);
+        ks = p < line_end ? p : line_end;
+    } else {
+        ks = sf;
     }
-    const char *ks = p;
-    const char *ke = line + strlen(line);
+    const char *ke;
     if (k->end > 0) {
-        /* walk to the end field, then take everything up to its end; `-k2,2`
-           means exactly field 2, not "the rest of the line" */
-        int f = field;
-        while (*p && f < k->end) {
-            if (sort_sep) {
-                while (*p && *p != sort_sep) p++;
-                if (*p == sort_sep) {
-                    p++;
-                    f++;
-                } else {
-                    break;
-                }
-            } else {
-                while (*p && !isspace((unsigned char)*p)) p++;
-                while (*p && isspace((unsigned char)*p)) p++;
-                f++;
-            }
-        }
-        const char *end = p;
-        if (sort_sep) {
-            while (*end && *end != sort_sep) end++;
+        const char *ef, *ee;
+        sort_field_bounds(line, k->end, &ef, &ee);
+        if (k->end_char > 0) {
+            const char *p = ef + (size_t)k->end_char;
+            ke = p < line_end ? p : line_end;
         } else {
-            while (*end && !isspace((unsigned char)*end)) end++;
+            ke = ee;
         }
-        ke = end;
+    } else {
+        ke = line_end;
     }
     if (ke < ks) ke = ks;
-    if (ignore && !sort_sep)
+    if (ignore && !sort_has_sep)
         while (ks < ke && isspace((unsigned char)*ks)) ks++;
     return xstrndup(ks, (size_t)(ke - ks));
 }
@@ -172,12 +188,74 @@ static int version_cmp(const char *a, const char *b) {
     return 0;
 }
 
+static unsigned char general_value(const char *s, double *out) {
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (!end || end == s) { *out = 0; return 0; }
+    if (v != v) { *out = 0; return 1; }
+    *out = v;
+    return 2;
+}
+
+/* GNU sort -n：按十进制前缀比较任意精度数值；不认前导 '+'、指数、inf/NaN
+   （这些都按数值 0 处理），尾随字符忽略。 */
+typedef struct {
+    const char *ip, *fp;
+    size_t il, fl;
+    int neg;
+} sort_num_parts;
+
+static void sort_num_parse(const char *s, sort_num_parts *n) {
+    memset(n, 0, sizeof(*n));
+    const char *p = s ? s : "";
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '-') { n->neg = 1; p++; }
+    while (*p == '0') p++;
+    const char *isig = p;
+    while (isdigit((unsigned char)*p)) p++;
+    n->ip = isig;
+    n->il = (size_t)(p - isig);
+    if (*p == '.') {
+        p++;
+        n->fp = p;
+        while (isdigit((unsigned char)*p)) p++;
+        n->fl = (size_t)(p - n->fp);
+        while (n->fl > 0 && n->fp[n->fl - 1] == '0') n->fl--;
+    }
+    if (n->il == 0 && n->fl == 0) n->neg = 0;
+}
+
+static int sort_num_abs_cmp(const sort_num_parts *a, const sort_num_parts *b) {
+    if (a->il != b->il) return a->il < b->il ? -1 : 1;
+    if (a->il) {
+        int c = memcmp(a->ip, b->ip, a->il);
+        if (c != 0) return c < 0 ? -1 : 1;
+    }
+    size_t n = a->fl > b->fl ? a->fl : b->fl;
+    for (size_t k = 0; k < n; k++) {
+        char ca = k < a->fl ? a->fp[k] : '0';
+        char cb = k < b->fl ? b->fp[k] : '0';
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    return 0;
+}
+
+static int sort_numcmp_n(const char *a, const char *b) {
+    sort_num_parts x, y;
+    sort_num_parse(a, &x);
+    sort_num_parse(b, &y);
+    if (x.neg != y.neg) return x.neg ? -1 : 1;
+    int r = sort_num_abs_cmp(&x, &y);
+    return x.neg ? -r : r;
+}
+
 static int sort_key_cmp_at(const sortrec *x, const sortrec *y, int ki) {
     const sortkey *k = &sort_keys[ki];
     const char *ka = x->keys[ki], *kb = y->keys[ki];
     /* GNU：键上出现任意修饰符时，该键只用键自己的选项，不继承全局 -n/-r/...；
        没有修饰符的键才继承全局选项。 */
     int numeric = k->has_mods ? k->numeric : sort_numeric;
+    int general = k->has_mods ? k->general : sort_general;
     int human = k->has_mods ? k->human : sort_human;
     int month = k->has_mods ? k->month : sort_month;
     int version = k->has_mods ? k->version : sort_version;
@@ -190,8 +268,20 @@ static int sort_key_cmp_at(const sortrec *x, const sortrec *y, int ki) {
     } else if (version) {
         r = version_cmp(ka, kb);
     } else if (numeric || human) {
-        double dx = x->nums[ki], dy = y->nums[ki];
-        r = (dx < dy) ? -1 : (dx > dy ? 1 : 0);
+        if (human) {
+            double dx = x->nums[ki], dy = y->nums[ki];
+            r = (dx < dy) ? -1 : (dx > dy ? 1 : 0);
+        } else if (general) {
+            unsigned char cx = x->gclass[ki], cy = y->gclass[ki];
+            if (cx != cy) r = cx < cy ? -1 : 1;
+            else if (cx < 2) r = 0;
+            else {
+                double dx = x->nums[ki], dy = y->nums[ki];
+                r = (dx < dy) ? -1 : (dx > dy ? 1 : 0);
+            }
+        } else {
+            r = sort_numcmp_n(ka, kb);
+        }
     } else if (fold) {
         r = ws_strcasecmp(ka, kb);
     } else {
@@ -222,44 +312,126 @@ static int rec_cmp(const void *a, const void *b) {
     return r;
 }
 
-static void sort_key_mods(sortkey *k, const char *p) {
-    for (; *p; p++) {
-        switch (*p) {
-        case 'n': k->numeric = 1; k->has_mods = 1; break;
-        case 'g': k->numeric = 1; k->has_mods = 1; break;
-        case 'r': k->reverse = 1; k->has_mods = 1; break;
-        case 'f': k->fold = 1; k->has_mods = 1; break;
-        case 'M': k->month = 1; k->has_mods = 1; break;
-        case 'V': k->version = 1; k->has_mods = 1; break;
-        case 'h': k->human = 1; k->has_mods = 1; break;
-        case 'b': k->ignore_blanks = 1; k->has_mods = 1; break;
-        default: break; /* d, i are accepted and ignored */
-        }
+static int sort_apply_mod_char(sortkey *k, char c) {
+    switch (c) {
+    case 'n': k->numeric = 1; k->has_mods = 1; return 0;
+    case 'g': k->numeric = 1; k->general = 1; k->has_mods = 1; return 0;
+    case 'r': k->reverse = 1; k->has_mods = 1; return 0;
+    case 'f': k->fold = 1; k->has_mods = 1; return 0;
+    case 'M': k->month = 1; k->has_mods = 1; return 0;
+    case 'V': k->version = 1; k->has_mods = 1; return 0;
+    case 'h': k->human = 1; k->has_mods = 1; return 0;
+    case 'b': k->ignore_blanks = 1; k->has_mods = 1; return 0;
+    case 'd': case 'i': return 0; /* accepted and ignored like before */
+    default: return -1;
     }
 }
 
-static void sort_parse_key(const char *spec) {
-    if (sort_nkeys >= SORT_MAX_KEYS) return;
-    sortkey *k = &sort_keys[sort_nkeys++];
+static int sort_parse_key(const char *spec) {
+    if (sort_nkeys >= SORT_MAX_KEYS) {
+        errf("sort: too many keys\n");
+        return -1;
+    }
+    sortkey *k = &sort_keys[sort_nkeys];
     memset(k, 0, sizeof(*k));
     const char *p = spec;
-    k->start = atoi(p);
-    while (isdigit((unsigned char)*p)) p++;
+    if (!isdigit((unsigned char)*p)) {
+        errf("sort: invalid number at field start: invalid count at start of '%s'\n", spec);
+        return -1;
+    }
+    char *endp = NULL;
+    long v = strtol(p, &endp, 10);
+    if (v == 0) {
+        errf("sort: field number is zero: invalid field specification '%s'\n", spec);
+        return -1;
+    }
+    if (v < 0 || v > 1000000000L) {
+        errf("sort: invalid field specification '%s'\n", spec);
+        return -1;
+    }
+    k->start = (int)v;
+    p = endp;
     if (*p == '.') {
         p++;
-        while (isdigit((unsigned char)*p)) p++;
+        if (!isdigit((unsigned char)*p)) {
+            errf("sort: invalid character offset: invalid field specification '%s'\n", spec);
+            return -1;
+        }
+        long c = strtol(p, &endp, 10);
+        p = endp;
+        if (c == 0) {
+            errf("sort: character offset is zero: invalid field specification '%s'\n", spec);
+            return -1;
+        }
+        k->start_char = (int)c;
     }
-    k->end = 0;
+    while (*p && *p != ',') {
+        if (sort_apply_mod_char(k, *p) < 0) {
+            errf("sort: invalid ordering option: '%s'\n", p);
+            return -1;
+        }
+        p++;
+    }
     if (*p == ',') {
         p++;
-        k->end = atoi(p);
-        while (isdigit((unsigned char)*p)) p++;
+        if (!isdigit((unsigned char)*p)) {
+            errf("sort: invalid number after ',': invalid count at start of '%s'\n", p);
+            return -1;
+        }
+        long f = strtol(p, &endp, 10);
+        p = endp;
+        if (f == 0) {
+            errf("sort: field number is zero: invalid field specification '%s'\n", spec);
+            return -1;
+        }
+        if (f < 0 || f > 1000000000L) {
+            errf("sort: invalid field specification '%s'\n", spec);
+            return -1;
+        }
+        k->end = (int)f;
         if (*p == '.') {
             p++;
-            while (isdigit((unsigned char)*p)) p++;
+            if (!isdigit((unsigned char)*p)) {
+                errf("sort: invalid character offset: invalid field specification '%s'\n", spec);
+                return -1;
+            }
+            long c = strtol(p, &endp, 10);
+            p = endp;
+            if (c == 0) {
+                errf("sort: character offset is zero: invalid field specification '%s'\n", spec);
+                return -1;
+            }
+            k->end_char = (int)c;
+        }
+        while (*p) {
+            if (sort_apply_mod_char(k, *p) < 0) {
+                errf("sort: invalid ordering option: '%s'\n", p);
+                return -1;
+            }
+            p++;
         }
     }
-    sort_key_mods(k, p);
+    sort_nkeys++;
+    return 0;
+}
+
+static int sort_set_sep(const char *v) {
+    if (strcmp(v, "\\0") == 0) {
+        sort_sep = '\0';
+        sort_has_sep = 1;
+        return 0;
+    }
+    if (!v[0]) {
+        errf("sort: empty tab\n");
+        return -1;
+    }
+    if (v[1]) {
+        errf("sort: multi-character tab '%s'\n", v);
+        return -1;
+    }
+    sort_sep = v[0];
+    sort_has_sep = 1;
+    return 0;
 }
 
 /* sort — 排序。
@@ -267,10 +439,11 @@ static void sort_parse_key(const char *spec) {
  * 要点：稳定排序，相等键保持输入顺序。
  */
 int applet_sort(int argc, char **argv) {
-    sort_numeric = sort_reverse = sort_fold = sort_human = 0;
+    sort_numeric = sort_general = sort_reverse = sort_fold = sort_human = 0;
     sort_nkeys = 0;
     memset(sort_keys, 0, sizeof(sort_keys));
     sort_sep = 0;
+    sort_has_sep = 0;
     int unique = 0, check = 0, check_quiet = 0;
     sort_month = sort_version = sort_zero = 0;
     sort_stable = 0;
@@ -283,30 +456,42 @@ int applet_sort(int argc, char **argv) {
             i++;
             break;
         }
-        if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
-            sort_parse_key(argv[++i]);
+        if (strcmp(argv[i], "-k") == 0) {
+            if (i + 1 >= argc) {
+                errf("sort: option requires an argument -- 'k'\n");
+                return 2;
+            }
+            if (sort_parse_key(argv[++i]) < 0) return 2;
             continue;
         }
-        if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
-            sort_sep = argv[++i][0];
+        if (strcmp(argv[i], "-t") == 0) {
+            if (i + 1 >= argc) {
+                errf("sort: option requires an argument -- 't'\n");
+                return 2;
+            }
+            if (sort_set_sep(argv[++i]) < 0) return 2;
             continue;
         }
-        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "-o") == 0) {
+            if (i + 1 >= argc) {
+                errf("sort: option requires an argument -- 'o'\n");
+                return 2;
+            }
             outfile = argv[++i];
             continue;
         }
         if (strncmp(argv[i], "-t", 2) == 0 && argv[i][2]) {
-            sort_sep = argv[i][2];
+            if (sort_set_sep(argv[i] + 2) < 0) return 2;
             continue;
         }
         if (strncmp(argv[i], "-k", 2) == 0 && argv[i][2]) {
-            sort_parse_key(argv[i] + 2);
+            if (sort_parse_key(argv[i] + 2) < 0) return 2;
             continue;
         }
         for (const char *p = argv[i] + 1; *p; p++) {
             switch (*p) {
             case 'n': sort_numeric = 1; break;
-            case 'g': sort_numeric = 1; break;
+            case 'g': sort_numeric = 1; sort_general = 1; break;
             case 'r': sort_reverse = 1; break;
             case 'u': unique = 1; break;
             case 'f': sort_fold = 1; break;
@@ -331,6 +516,14 @@ int applet_sort(int argc, char **argv) {
         sort_nkeys = 1;
     }
     int first_operand = i;
+    if (check && outfile) {
+        errf("sort: options '-co' are incompatible\n");
+        return 2;
+    }
+    if (check && argc - i > 1) {
+        errf("sort: extra operand '%s' not allowed with -c\n", argv[i + 1]);
+        return 2;
+    }
     int status = 0;
     strvec all;
     sv_init(&all);
@@ -375,11 +568,14 @@ int applet_sort(int argc, char **argv) {
         recs[k].idx = k;
         recs[k].keys = (char **)xcalloc((size_t)sort_nkeys, sizeof(char *));
         recs[k].nums = (double *)xcalloc((size_t)sort_nkeys, sizeof(double));
+        recs[k].gclass = (unsigned char *)xcalloc((size_t)sort_nkeys, sizeof(unsigned char));
         for (int ki = 0; ki < sort_nkeys; ki++) {
             recs[k].keys[ki] = sort_key_dup_for(all.items[k], &sort_keys[ki]);
             int human = sort_keys[ki].has_mods ? sort_keys[ki].human : sort_human;
-            recs[k].nums[ki] = human ? human_value(recs[k].keys[ki])
-                                     : strtod(recs[k].keys[ki], NULL);
+            int general = sort_keys[ki].has_mods ? sort_keys[ki].general : sort_general;
+            if (human) recs[k].nums[ki] = human_value(recs[k].keys[ki]);
+            else if (general) recs[k].gclass[ki] = general_value(recs[k].keys[ki], &recs[k].nums[ki]);
+            else recs[k].nums[ki] = strtod(recs[k].keys[ki], NULL);
         }
     }
     /* GNU sort -u 会跳过 last-resort 比较，等价于对相等的键保持输入顺序 */
@@ -394,6 +590,7 @@ int applet_sort(int argc, char **argv) {
                     for (int ki = 0; ki < sort_nkeys; ki++) xfree(recs[q].keys[ki]);
                     xfree(recs[q].keys);
                     xfree(recs[q].nums);
+                    xfree(recs[q].gclass);
                 }
                 xfree(recs);
                 sv_free(&all);
@@ -405,6 +602,7 @@ int applet_sort(int argc, char **argv) {
             for (int ki = 0; ki < sort_nkeys; ki++) xfree(recs[q].keys[ki]);
             xfree(recs[q].keys);
             xfree(recs[q].nums);
+                    xfree(recs[q].gclass);
         }
         xfree(recs);
         sv_free(&all);
@@ -432,6 +630,7 @@ int applet_sort(int argc, char **argv) {
         for (int ki = 0; ki < sort_nkeys; ki++) xfree(recs[k].keys[ki]);
         xfree(recs[k].keys);
         xfree(recs[k].nums);
+                    xfree(recs[k].gclass);
     }
     xfree(recs);
     sv_free(&all);

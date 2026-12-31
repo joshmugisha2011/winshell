@@ -394,6 +394,38 @@ int applet_xargs(int argc, char **argv) {
     return status;
 }
 
+/* ------------------------------------------------------------------ paste / comm shared record readers */
+
+static int read_nul_record(text_reader *r, strbuf *line) {
+    sb_reset(line);
+    for (;;) {
+        size_t avail = r->len - r->pos;
+        if (avail) {
+            const char *start = r->buf + r->pos;
+            const char *z = (const char *)memchr(start, '\0', avail);
+            if (z) {
+                sb_add(line, start, (size_t)(z - start));
+                r->pos += (size_t)(z - start) + 1;
+                return 1;
+            }
+            sb_add(line, start, avail);
+            r->pos = r->len = 0;
+        }
+        if (r->eof) return line->len ? 1 : 0;
+        size_t got = 0;
+        int rc = fs_read_chunk(r->h, r->buf, sizeof r->buf, &got);
+        if (rc < 0) return -1;
+        if (rc == 0) { r->eof = 1; continue; }
+        r->len = got;
+        r->pos = 0;
+    }
+}
+
+static int read_record(text_reader *r, int zero, strbuf *line) {
+    if (zero) return read_nul_record(r, line);
+    return text_reader_line(r, line, NULL);
+}
+
 /* ------------------------------------------------------------------ paste */
 
 /* decode the -d list: \t \n \0 \\ are understood, everything else is literal */
@@ -423,40 +455,35 @@ static char paste_delim_at(const char *delims, size_t len, size_t pos) {
     return delims[pos % len];
 }
 
-static void paste_load(const char *path, strvec *lines, int zero) {
-    size_t len = 0;
-    char *data = read_file_all("paste", path, &len);
-    if (!data) return;
-    if (zero) {
-        size_t start = 0;
-        for (size_t k = 0; k < len; k++) {
-            if (data[k] == '\0') {
-                if (k > start) {
-                    char *s = (char *)xmalloc(k - start + 1);
-                    memcpy(s, data + start, k - start);
-                    s[k - start] = '\0';
-                    sv_push_own(lines, s);
-                } else {
-                    sv_push(lines, "");
-                }
-                start = k + 1;
-            }
-        }
-        if (start < len) {
-            char *s = (char *)xmalloc(len - start + 1);
-            memcpy(s, data + start, len - start);
-            s[len - start] = '\0';
-            sv_push_own(lines, s);
-        }
-    } else {
-        split_lines(data, len, lines);
+typedef struct {
+    const char *path;
+    HANDLE h;
+    int is_stdin;
+    int eof;
+    int has_line;
+    text_reader r;
+    strbuf line;
+} paste_stream;
+
+static int paste_read_stream(paste_stream *s, text_reader *stdin_r, int zero) {
+    if (s->eof) { s->has_line = 0; return 0; }
+    text_reader *r = s->is_stdin ? stdin_r : &s->r;
+    int rc = read_record(r, zero, &s->line);
+    if (rc <= 0) {
+        s->eof = 1;
+        s->has_line = 0;
+        return rc;
     }
-    xfree(data);
+    s->has_line = 1;
+    return 1;
 }
 
-/* paste — 按行合并多个文件。
- * 用法：paste [-d 分隔符] 文件...
- * 要点：某个文件先结束时用空字段补齐。
+
+/* paste — 按行或按文件把多个输入流合并成表格。
+ * 用法：paste [-d 分隔符] [-s] [-z] [文件...]
+ * 要点：并行模式逐行流式读取全部操作数，某文件先结束时用空字段补齐；
+ *       串行模式按操作数顺序逐个流式读完，多个 "-" 共享标准输入但串行时
+ *       第一个 "-" 会读到 EOF，后续 "-" 只剩空行（GNU 行为）。
  */
 int applet_paste(int argc, char **argv) {
     const char *spec = "\t";
@@ -477,7 +504,11 @@ int applet_paste(int argc, char **argv) {
                 zero = 1;
                 continue;
             }
-            if (strcmp(argv[i], "--delimiters") == 0 && i + 1 < argc) {
+            if (strcmp(argv[i], "--delimiters") == 0) {
+                if (i + 1 >= argc) {
+                    errf("paste: option '--delimiters' requires an argument\n");
+                    return 1;
+                }
                 spec = argv[++i];
                 continue;
             }
@@ -486,127 +517,222 @@ int applet_paste(int argc, char **argv) {
                 continue;
             }
             errf("paste: unrecognized option '%s'\n", argv[i]);
-            return 2;
+            return 1;
         }
         if (argv[i][0] == '-' && argv[i][1]) {
             /* 支持 -sd'-,' 这类合并写法 */
-            for (const char *p = argv[i] + 1; *p; p++) {
-                if (*p == 's') {
+            for (const char *q = argv[i] + 1; *q; q++) {
+                if (*q == 's') {
                     serial = 1;
                     continue;
                 }
-                if (*p == 'z') {
+                if (*q == 'z') {
                     zero = 1;
                     continue;
                 }
-                if (*p == 'd') {
-                    const char *v = p[1] ? p + 1 : (i + 1 < argc ? argv[++i] : NULL);
+                if (*q == 'd') {
+                    const char *v = q[1] ? q + 1 : (i + 1 < argc ? argv[++i] : NULL);
                     if (!v) {
                         errf("paste: option requires an argument -- 'd'\n");
-                        return 2;
+                        return 1;
                     }
                     spec = v;
                     break;
                 }
-                errf("paste: invalid option -- '%c'\n", *p);
-                return 2;
+                errf("paste: invalid option -- '%c'\n", *q);
+                return 1;
             }
             continue;
         }
         break;
     }
     delims = paste_delims(spec, &ndelim);
-    if (ndelim == 0) ndelim = 1; /* an empty -d list means "no delimiter" */
+    if (ndelim == 0) ndelim = 1;
 
-    /* without operands paste reads standard input, like every other filter */
-    int nfiles = argc - i > 0 ? argc - i : 1, rc = 0;
-    int ndash = 0;
+    int nfiles = argc - i > 0 ? argc - i : 1;
+    int status = 0;
+    paste_stream *ss = (paste_stream *)xcalloc((size_t)nfiles, sizeof(paste_stream));
+    text_reader stdin_r;
+    int have_stdin = 0;
     for (int k = 0; k < nfiles; k++) {
-        const char *fname = (i + k < argc) ? argv[i + k] : "-";
-        if (strcmp(fname, "-") == 0) ndash++;
-    }
-    /* 多个 "-" 共用一个 stdin：按操作数顺序轮流取行（GNU 的行为），
-       不能各自读一遍——第二次读只会得到 EOF */
-    /* GNU paste 先打开全部操作数再输出；有文件打不开时不得吐出部分结果 */
-    for (int k = 0; k < nfiles; k++) {
-        const char *fname = (i + k < argc) ? argv[i + k] : "-";
-        if (strcmp(fname, "-") == 0) continue;
-        HANDLE h;
-        if (fs_open_read(fname, &h) < 0) {
-            errf("paste: %s: %s\n", fname, ws_strerror());
-            xfree(delims);
-            return 1;
-        }
-        if (h != ws_io->in) fs_close(h);
-    }
-    strvec stdin_all;
-    sv_init(&stdin_all);
-    if (ndash > 0) paste_load("-", &stdin_all, zero);
-    strvec *sets = (strvec *)xcalloc((size_t)nfiles, sizeof(strvec));
-    int dash_seen = 0;
-    for (int k = 0; k < nfiles; k++) {
-        const char *fname = (i + k < argc) ? argv[i + k] : "-";
-        sv_init(&sets[k]);
-        if (strcmp(fname, "-") == 0) {
-            int slot = dash_seen++;
-            if (ndash > 1) {
-                for (size_t j = (size_t)slot; j < stdin_all.count; j += (size_t)ndash)
-                    sv_push(&sets[k], stdin_all.items[j]);
-            } else {
-                for (size_t j = 0; j < stdin_all.count; j++) sv_push(&sets[k], stdin_all.items[j]);
-            }
+        ss[k].path = (i + k < argc) ? argv[i + k] : "-";
+        sb_init(&ss[k].line);
+        if (strcmp(ss[k].path, "-") == 0) {
+            ss[k].is_stdin = 1;
+            have_stdin = 1;
             continue;
         }
-        paste_load(fname, &sets[k], zero);
-        if (sets[k].count == 0 && !ws_file_exists(fname)) rc = 1;
+        if (fs_open_read(ss[k].path, &ss[k].h) < 0) {
+            errf("paste: %s: %s\n", ss[k].path, ws_strerror());
+            status = 1;
+            goto paste_done;
+        }
+        text_reader_init(&ss[k].r, ss[k].h);
     }
-    sv_free(&stdin_all);
-    size_t pos = 0;
+    if (have_stdin) text_reader_init(&stdin_r, ws_io->in);
+
     if (serial) {
-        for (int k = 0; k < nfiles; k++) {
-            pos = 0;
-            for (size_t l = 0; l < sets[k].count; l++) {
-                if (l) {
-                    char d = paste_delim_at(delims, ndelim, pos++);
-                    if (d) outn(&d, 1);
+        for (int k = 0; k < nfiles && status == 0; k++) {
+            size_t pos = 0;
+            int first = 1;
+            for (;;) {
+                int rc = paste_read_stream(&ss[k], &stdin_r, zero);
+                if (rc < 0) {
+                    errf("paste: %s: %s\n", ss[k].path, ws_strerror());
+                    status = 1;
+                    break;
                 }
-                out(sets[k].items[l]);
+                if (rc == 0) break;
+                if (!first) {
+                    char d = paste_delim_at(delims, ndelim, pos++);
+                    if (d) io_write(ws_io, 0, &d, 1);
+                }
+                if (ss[k].line.len) io_write(ws_io, 0, ss[k].line.data, ss[k].line.len);
+                first = 0;
             }
-            if (zero) io_write(ws_io, 0, "\0", 1);
-            else out("\n");
+            if (status == 0) {
+                char eol = zero ? '\0' : '\n';
+                io_write(ws_io, 0, &eol, 1);
+                io_flush(ws_io);
+                if (ws_pipe_broken()) status = 141;
+                else if (ws_cancel_requested()) status = 130;
+            }
         }
     } else {
-        size_t max = 0;
-        for (int k = 0; k < nfiles; k++)
-            if (sets[k].count > max) max = sets[k].count;
-        for (size_t l = 0; l < max; l++) {
+        strbuf outb;
+        sb_init(&outb);
+        for (;;) {
+            int any = 0;
+            for (int k = 0; k < nfiles; k++) {
+                int rc = paste_read_stream(&ss[k], &stdin_r, zero);
+                if (rc < 0) {
+                    errf("paste: %s: %s\n", ss[k].path, ws_strerror());
+                    status = 1;
+                    break;
+                }
+                if (rc > 0) any = 1;
+            }
+            if (status != 0) break;
+            if (!any) break;
+            sb_reset(&outb);
             for (int k = 0; k < nfiles; k++) {
                 if (k) {
-                    /* 分隔符按“列序号”轮转，每行都从头开始（GNU 行为） */
                     char d = paste_delim_at(delims, ndelim, (size_t)(k - 1));
-                    if (d) outn(&d, 1);
+                    if (d) sb_addc(&outb, d);
                 }
-                if (l < sets[k].count) out(sets[k].items[l]);
+                if (ss[k].has_line && ss[k].line.len)
+                    sb_add(&outb, ss[k].line.data, ss[k].line.len);
             }
-            if (zero) io_write(ws_io, 0, "\0", 1);
-            else out("\n");
+            sb_addc(&outb, zero ? '\0' : '\n');
+            io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
+            io_flush(ws_io);
+            if (ws_pipe_broken()) { status = 141; break; }
+            if (ws_cancel_requested()) { status = 130; break; }
         }
+        sb_free(&outb);
     }
-    for (int k = 0; k < nfiles; k++) sv_free(&sets[k]);
-    xfree(sets);
+paste_done:
+    for (int k = 0; k < nfiles; k++) {
+        if (!ss[k].is_stdin && ss[k].h) fs_close(ss[k].h);
+        sb_free(&ss[k].line);
+    }
+    xfree(ss);
     xfree(delims);
-    (void)ndelim;
-    return rc;
+    return status;
 }
 
-/* comm — 比较两个已排序文件的三列。
- * 用法：comm [-123] 文件1 文件2
- * 要点：输入必须有序，否则结果无意义。
- */
+/* comm — 比较两个已排序文件的三列。逐行流式读取，不把整个文件载入内存。 */
+
+typedef struct {
+    const char *path;
+    int fileno;
+    HANDLE h;
+    int is_stdin;
+    int eof;
+    int have_prev;
+    int warned;
+    text_reader r;
+    strbuf line;
+    strbuf prev;
+} comm_stream;
+
+static void comm_stream_free(comm_stream *s) {
+    if (s->h && !s->is_stdin) fs_close(s->h);
+    sb_free(&s->line);
+    sb_free(&s->prev);
+}
+
+static int comm_stream_open(comm_stream *s, const char *path, int fileno) {
+    memset(s, 0, sizeof(*s));
+    s->path = path;
+    s->fileno = fileno;
+    sb_init(&s->line);
+    sb_init(&s->prev);
+    if (strcmp(path, "-") == 0) {
+        s->h = ws_io->in;
+        s->is_stdin = 1;
+    } else if (fs_open_read(path, &s->h) < 0) {
+        errf("comm: %s: %s\n", path, ws_strerror());
+        sb_free(&s->line);
+        sb_free(&s->prev);
+        return -1;
+    }
+    text_reader_init(&s->r, s->h);
+    return 0;
+}
+
+/* 读下一行；check_active 为真时与上一行比较检测逆序。
+   abort_disorder 为真（--check-order）时发现逆序立即返回 -2 由调用方中止；
+   默认模式只警告并置 order_bad（每文件一次），末尾再汇总报 input 未排序。 */
+static int comm_stream_read(comm_stream *s, int zero, int check_active,
+                            int abort_disorder, int *order_bad) {
+    if (s->eof) return 0;
+    int rc = read_record(&s->r, zero, &s->line);
+    if (rc < 0) {
+        errf("comm: %s: %s\n", s->path, ws_strerror());
+        s->eof = 1;
+        return -1;
+    }
+    if (rc == 0) {
+        s->eof = 1;
+        return 0;
+    }
+    if (check_active && s->have_prev &&
+        strcmp(s->prev.data ? s->prev.data : "", s->line.data ? s->line.data : "") > 0) {
+        if (abort_disorder) {
+            errf("comm: file %d is not in sorted order\n", s->fileno);
+            return -2;
+        }
+        if (!s->warned) {
+            errf("comm: file %d is not in sorted order\n", s->fileno);
+            s->warned = 1;
+        }
+        if (order_bad) *order_bad = 1;
+    }
+    s->have_prev = 1;
+    sb_reset(&s->prev);
+    sb_add(&s->prev, s->line.data ? s->line.data : "", s->line.len);
+    return 1;
+}
+
+static int comm_emit(strbuf *outb, const char *data, size_t len, int pads,
+                     const char *delim, int zero) {
+    sb_reset(outb);
+    for (int t = 0; t < pads; t++) sb_adds(outb, delim);
+    if (len) sb_add(outb, data, len);
+    sb_addc(outb, zero ? '\0' : '\n');
+    io_write(ws_io, 0, outb->data ? outb->data : "", outb->len);
+    io_flush(ws_io);
+    if (ws_pipe_broken()) return -1;
+    if (ws_cancel_requested()) return 1;
+    return 0;
+}
 
 int applet_comm(int argc, char **argv) {
     int show[3] = {1, 1, 1};
     const char *outdelim = "\t";
+    int zero = 0, total = 0;
+    int order_mode = 0; /* 1=--check-order, -1=--nocheck-order, 0=GNU 默认 */
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -615,97 +741,128 @@ int applet_comm(int argc, char **argv) {
             i++;
             break;
         }
-        if (strncmp(a, "--output-delimiter=", 19) == 0) {
-            outdelim = a + 19;
-            continue;
-        }
-        if (strcmp(a, "--output-delimiter") == 0) {
-            if (i + 1 >= argc) {
-                errf("comm: option '--output-delimiter' requires an argument\n");
-                return 1;
+        if (a[0] == '-' && a[1] == '-') {
+            if (strcmp(a, "--total") == 0) { total = 1; continue; }
+            if (strcmp(a, "--check-order") == 0) { order_mode = 1; continue; }
+            if (strcmp(a, "--nocheck-order") == 0) { order_mode = -1; continue; }
+            if (strcmp(a, "--zero-terminated") == 0) { zero = 1; continue; }
+            if (strncmp(a, "--output-delimiter=", 19) == 0) {
+                outdelim = a + 19;
+                continue;
             }
-            outdelim = argv[++i];
-            continue;
+            if (strcmp(a, "--output-delimiter") == 0) {
+                if (i + 1 >= argc) {
+                    errf("comm: option '--output-delimiter' requires an argument\n");
+                    return 1;
+                }
+                outdelim = argv[++i];
+                continue;
+            }
+            errf("comm: unrecognized option '%s'\n", a);
+            return 1;
         }
         for (const char *p = a + 1; *p; p++) {
             if (*p == '1') show[0] = 0;
             else if (*p == '2') show[1] = 0;
             else if (*p == '3') show[2] = 0;
+            else if (*p == 'z') zero = 1;
             else {
                 errf("comm: invalid option -- '%c'\n", *p);
-                return 2;
+                return 1;
             }
         }
     }
     if (argc - i < 2) {
         errf("comm: missing operand\n");
-        return 1; /* GNU comm reports a usage error, not a "serious trouble" 2 */
+        return 1;
     }
-    int rc = 0;
-    strvec a, b;
-    sv_init(&a);
-    sv_init(&b);
-    size_t la = 0, lb = 0;
-    char *da = read_file_all("comm", argv[i], &la);
-    char *db = read_file_all("comm", argv[i + 1], &lb);
-    if (!da) rc = 1;
-    if (!db) rc = 1;
-    if (da) split_lines(da, la, &a);
-    if (db) split_lines(db, lb, &b);
-    xfree(da);
-    xfree(db);
-    /* GNU pads a line by the number of preceding columns it actually prints, so
-       `comm -12` emits the common lines with no prefix at all; each suppressed
-       column's separator is replaced by --output-delimiter as a whole string. */
-    size_t pad2 = show[0] ? 1 : 0;
-    size_t pad3n = (show[0] ? 1 : 0) + (show[1] ? 1 : 0);
-    size_t x = 0, y = 0;
-    /* GNU comm insists on sorted input: it warns once per file and exits 1 */
-    int order_bad_a = 0, order_bad_b = 0;
-    while (x < a.count || y < b.count) {
-        if (!order_bad_a && x > 0 && x < a.count &&
-            strcmp(a.items[x - 1], a.items[x]) > 0) {
-            errf("comm: file 1 is not in sorted order\n");
-            order_bad_a = 1;
-            rc = 1;
-        }
-        if (!order_bad_b && y > 0 && y < b.count && strcmp(b.items[y - 1], b.items[y]) > 0) {
-            errf("comm: file 2 is not in sorted order\n");
-            order_bad_b = 1;
-            rc = 1;
-        }
-        int cmp;
-        if (x >= a.count) cmp = 1;
-        else if (y >= b.count) cmp = -1;
-        else cmp = strcmp(a.items[x], b.items[y]);
-        if (cmp < 0) {
-            if (show[0]) {
-                out(a.items[x]);
-                out("\n");
-            }
-            x++;
-        } else if (cmp > 0) {
-            if (show[1]) {
-                for (size_t t = 0; t < pad2; t++) out(outdelim);
-                out(b.items[y]);
-                out("\n");
-            }
-            y++;
-        } else {
-            if (show[2]) {
-                for (size_t t = 0; t < pad3n; t++) out(outdelim);
-                out(a.items[x]);
-                out("\n");
-            }
-            x++;
-            y++;
-        }
+    if (argc - i > 2) {
+        errf("comm: extra operand '%s'\n", argv[i + 2]);
+        return 1;
     }
-    sv_free(&a);
-    sv_free(&b);
-    return rc;
-}
 
+    comm_stream A, B;
+    if (comm_stream_open(&A, argv[i], 1) < 0) return 1;
+    if (comm_stream_open(&B, argv[i + 1], 2) < 0) {
+        comm_stream_free(&A);
+        return 1;
+    }
+    strbuf outb;
+    sb_init(&outb);
+    size_t counts[3] = {0, 0, 0};
+    int status = 0, diverged = 0, order_bad = 0, abort_now = 0;
+    int check_active = (order_mode == 1) ? 1 : 0;
+    int abort_disorder = (order_mode == 1);
+    int ha = 0, hb = 0;
+    /* 初次读取；默认模式在发现不可配对行前不检查顺序（与 GNU 一致，全配对时
+       即使输入无序也不报）。 */
+    ha = comm_stream_read(&A, zero, check_active, abort_disorder, &order_bad);
+    if (ha == 1 || ha == 0)
+        hb = comm_stream_read(&B, zero, check_active, abort_disorder, &order_bad);
+    if (ha < 0 || hb < 0) {
+        status = 1;
+        goto comm_done;
+    }
+    int pad2 = show[0] ? 1 : 0;
+    int pad3 = (show[0] ? 1 : 0) + (show[1] ? 1 : 0);
+    while (ha > 0 || hb > 0) {
+        int cmp;
+        if (ha <= 0) cmp = 1;
+        else if (hb <= 0) cmp = -1;
+        else cmp = strcmp(A.line.data ? A.line.data : "", B.line.data ? B.line.data : "");
+        if (cmp != 0) diverged = 1;
+        if (order_mode == 0 && diverged) check_active = 1;
+        if (cmp < 0) {
+            counts[0]++;
+            if (show[0]) {
+                int er = comm_emit(&outb, A.line.data ? A.line.data : "", A.line.len, 0, outdelim, zero);
+                if (er != 0) { status = er < 0 ? 141 : 130; break; }
+            }
+            ha = comm_stream_read(&A, zero, check_active, abort_disorder, &order_bad);
+            if (ha < 0) { status = 1; abort_now = (ha == -2); break; }
+        } else if (cmp > 0) {
+            counts[1]++;
+            if (show[1]) {
+                int er = comm_emit(&outb, B.line.data ? B.line.data : "", B.line.len, pad2, outdelim, zero);
+                if (er != 0) { status = er < 0 ? 141 : 130; break; }
+            }
+            hb = comm_stream_read(&B, zero, check_active, abort_disorder, &order_bad);
+            if (hb < 0) { status = 1; abort_now = (hb == -2); break; }
+        } else {
+            counts[2]++;
+            if (show[2]) {
+                int er = comm_emit(&outb, A.line.data ? A.line.data : "", A.line.len, pad3, outdelim, zero);
+                if (er != 0) { status = er < 0 ? 141 : 130; break; }
+            }
+            ha = comm_stream_read(&A, zero, check_active, abort_disorder, &order_bad);
+            if (ha < 0) { status = 1; abort_now = (ha == -2); break; }
+            hb = comm_stream_read(&B, zero, check_active, abort_disorder, &order_bad);
+            if (hb < 0) { status = 1; abort_now = (hb == -2); break; }
+        }
+        if (ws_cancel_requested()) { status = status ? status : 130; break; }
+    }
+    if (!abort_now && order_bad && status == 0) {
+        errf("comm: input is not in sorted order\n");
+        status = 1;
+    }
+    if (!abort_now && total && (status == 0 || status == 1)) {
+        sb_reset(&outb);
+        for (int k = 0; k < 3; k++) {
+            sb_printf(&outb, "%zu", counts[k]);
+            sb_adds(&outb, outdelim);
+        }
+        sb_adds(&outb, "total");
+        sb_addc(&outb, zero ? '\0' : '\n');
+        io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
+        io_flush(ws_io);
+        if (ws_pipe_broken()) status = status ? status : 141;
+    }
+comm_done:
+    sb_free(&outb);
+    comm_stream_free(&A);
+    comm_stream_free(&B);
+    return status;
+}
 /* -------------------------------------------------------------------- fmt */
 
 /* GNU fmt 不是贪心填行：它在一段文字上做代价最优的断行，同时惩罚行偏离 goal、
