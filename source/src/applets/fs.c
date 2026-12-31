@@ -666,7 +666,13 @@ int applet_cat(int argc, char **argv) {
                     sb_addc(&o, c);
                 }
             }
-            if (o.len) io_write(ws_io, 0, o.data, o.len);
+            if (o.len) {
+                io_write(ws_io, 0, o.data, o.len);
+                /* Flush each chunk so `cat` can serve as a long-lived filter
+                   behind a pipe or a coprocess instead of holding a short line
+                   in the output buffer until EOF. */
+                io_flush(ws_io);
+            }
             o.len = 0;
             if (ws_pipe_broken() || ws_cancel_requested()) break;
         }

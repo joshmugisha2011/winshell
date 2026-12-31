@@ -32,7 +32,7 @@ WinShell 走第三条路：**原生 Win32 进程，自己实现 shell 的解析�
 
 ## 30 秒上手
 
-1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.13-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
+1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.14-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
 2. 打开一个新终端，输入 `winshell`；也可以在 `Win+R` 里输入 `WinShell`，或在 Windows Terminal 的配置文件列表里选择 WinShell；
 3. 试试这些：
 
@@ -46,7 +46,7 @@ echo "files: $(ls -1 | wc -l), sum: $((3 * 7))"
 # 真正可用的 sudo：输入当前 Windows 账户的密码
 sudo net session
 
-# 中文手册，160 条，按命令查
+# 中文手册，161 条，按命令查
 man sed
 
 # 来点娱乐：随机短句配 ASCII 小牛；about 查看版本、作者与协议
@@ -71,7 +71,7 @@ minesweeper -r 6 -c 6 -m 5
 | **48 个内建** | `cd` `export` `declare` `readonly` `read` `test` `eval` `source` `jobs` 等，语义按 POSIX，清单用 `help` 查看 |
 | **完整语法** | 引号与转义、`${v:-x}` 系列、`$(...)`、`$((...))`、`<<` / `<<-` / `<<<`、`&&` `\|\|`、`if` `for` `while` `case`、函数与 `local`、变量属性（`declare`/`typeset`/`readonly`、`-i` 整数/算术、`-l`/`-u` 大小写、`-t` trace、`-a` 索引数组、`-A` 关联数组、只读、导出与 nameref 引用、`+n/+x/+i/+l/+u/+t` 清除与解除引用属性、`+a/+A` 数组属性清除规则、`declare -f/-F` 函数查看、`export -n` 取消导出、`export -f` / `declare -fx` 函数导出与环境导入、数组基名标量取 `a[0]`、`declare -g` 穿透局部遮蔽按全局 nameref 链写全局目标）、完整数组语义（`declare/local -a/-A arr=(...)`、显式下标复合赋值 `a=([2]=two [5]=five)` 与自动下标混合、动态下标 / 算术下标、`${!a[@]}` 键枚举、`${a[idx]:=v}` 默认赋值、nameref 数组、关联数组字符串键 `m[k]=v` / `m=([key]=value)` / 键枚举 / 按值查询、空数组基元数据 `declare -a e=()` 与局部数组帧恢复）
 | **文本处理** | `grep` / `sed` / `awk` / `sort` / `cut` / `tr` / `find` / `xargs` 常用选项齐全；`awk` 支持字段、模式、`BEGIN`/`END`、数组、`getline`、输出重定向与自定义函数，以及 `-f/-e`、`ARGV/ARGC`、`ENVIRON`、`system()`、`nextfile`、单字符/段落/多字符与正则 `RS`、`RT`、`sprintf()`、`match()`（含第三参数数组、`RSTART`/`RLENGTH`）、`rand()`/`srand()`、`atan2()`、`SUBSEP` 多维下标、真嵌套数组 `a[i][j]`（含 `length`、`for in`、`in`、`delete`、`split`/`match`、`getline` 与函数数组形参），以及 `cmd \|& getline` / `print \|& cmd` 双向协进程 |
-| **真实管道** | 段间用匿名管道连接，`yes \| head` 不会互锁；重定向支持 `2>&1`、`&>`、`<>`；进程替换 `<(...)` / `>(...)` 用每进程命名管道流式传输，不落临时文件 |
+| **真实管道** | 段间用匿名管道连接，`yes \| head` 不会互锁；重定向支持 `2>&1`、`&>`、`<>`、`>&$fd`/`<&$fd` 动态描述符目标与 `N>&-` 关闭；进程替换 `<(...)` / `>(...)` 用每进程命名管道流式传输，不落临时文件；`coproc [NAME] 命令` / `coproc [NAME] { 列表; }` 双向协进程提供 `NAME[0]` 读端、`NAME[1]` 写端（描述符 3..15）与 `NAME_PID`，支持 `read -u FD` 与 `wait`/`jobs` |
 | **sudo / su** | 密码交给 Windows 的 `LogonUserW` 校验；`sudo` 令牌 5 分钟，`su` 不过期并进入 root 上下文 |
 | **内存安全** | 自研引用计数运行时（ARC）+ 三档检测：记账、毒化隔离区、保护页 |
 | **形式化证明** | Lean 4 覆盖通配匹配器与 ARC 的引用计数配对、弱引用提升、外部根判定、标记-清扫精确性，零 `sorry` |
@@ -156,7 +156,7 @@ cd source
 # 主程序与守护进程 -> build\winshell.exe, build\winshelld.exe
 pwsh -NoProfile -File .\build.ps1
 
-# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.13-setup.exe
+# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.14-setup.exe
 pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 
 # 或直接调 cargo（源码路径须为纯 ASCII；中文路径下请用上面的 build-menu.ps1，
@@ -164,7 +164,7 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 cd installer
 cargo build --release --locked
 
-# 说明书 -> build\winshell-manual-1.3.13.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
+# 说明书 -> build\winshell-manual-1.3.14.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
 # 手动编译时至少要跑两遍；若日志仍提示 Rerun，再补一遍
 cd ..\tex\manual
 xelatex -interaction=nonstopmode winshell-manual.tex
@@ -201,7 +201,7 @@ build/          最新安装包与 PDF
 
 ## 已知边界
 
-- `coproc` 协进程未实现；`awk` 的真正的嵌套数组 `a[i][j]`（经典 `a[i,j]`/`SUBSEP` 多维下标已可用）与 `|`/`&` 协进程也未实现；`awk` 的可空正则 `RS`（如 `a*`）会忽略零长匹配，只按非空匹配切分；
+- `coproc` 协进程已实现（1.3.14）：支持 `coproc [NAME] 命令 [参数]` 与 `coproc [NAME] { 列表; }`（仅后接复合命令时把第一个词识别为 NAME），提供 `NAME[0]` 读端、`NAME[1]` 写端（描述符 3..15，最多同时 6 个）与 `NAME_PID`；工作线程是克隆 shell 线程而不是独立 PID，且不继承父 shell 已有的高位描述符（3..15）；关闭描述符可写 `eval "exec ${NAME[1]}>&-"\`（不支持 bash 的 `{var}>&-` 花括号语法）；`awk` 真嵌套数组 `a[i][j]` 与 `|& getline` / `print |& cmd` 双向协进程已在 1.3.11/1.3.12 实现，可空正则 `RS`（如 `a*`）仍会忽略零长匹配，只按非空匹配切分；
 - `declare`/`typeset`/`local` 支持 `-p/-g/-n/-r/-x/-i/-l/-u/-t/-a/-A/-f/-F` 与 `+n/+x/+i/+l/+u/+t` 清除/解除属性以及 `+a/+A` 的 bash 数组属性清除规则，`export -n` 已实现；`declare -a/-A arr=(...)`、空数组 `a=()` 基元数据、关联数组与局部数组帧恢复已实现；`export -f` / `export -nf` 与 `declare -fx` / `declare +x -f` 已实现，函数以 `BASH_FUNC_名字%%=() { ... }` 环境格式传给子 WinShell 与 Git Bash；`declare +属性` 对不存在的名字创建未设置普通变量，越界负下标 `a[-N]` 会报 `bad array subscript` 且赋值/`${a[-N]:=v}` 返回 1（非交互脚本终止），`declare -F 名字` 只打印名字、`-pF` 打印 `declare -f/-fx`；暂不支持声明内建对关联数组复合字面量非 `[key]=value` 裸元素的全部 bash 细节，显式负下标读取报错后仍按未设置处理（`${#a[-N]}` 报错并返回 1），`declare -p` 数组按分组打印（关联数组键枚举按字典序而非 bash 内部哈希顺序），详见 `man declare` 与说明书第 5、6 章；
 - 进程替换路径是命名管道设备路径（`\\.\pipe\winshell-ps-...`）；像 `cmd /c type` 这种先探测文件属性再打开的外部消费者可能消耗单实例管道而报 `All pipe instances are busy.`，shell 自身重定向与 applet 正常；
 - Windows 没有原生 POSIX 权限位：WinShell 把完整模式写进 NTFS 备用数据流 `文件:winshell.mode`，`chmod` 的读/写/执行位与目录 `w+x` 会约束文件打开、外部程序启动及 cp/mv/rm/mkdir/rmdir/touch/ln/truncate/shred 等文件操作；不支持 ADS 的 FAT/部分网络盘上退化为只读属性与扩展名推断，模式位无法持久化，显式 root 上下文（`su`/守护进程）绕过读写位检查；
@@ -214,7 +214,7 @@ build/          最新安装包与 PDF
 ## 文档
 
 - 《WinShell 技术说明书》：架构、构建、使用、命令覆盖、内存模型、提权、移植、取舍，[PDF 下载](https://github.com/yunfan007/winshell/releases/latest)，LaTeX 源码在 `source/tex/manual/`；
-- 内置手册：`man <命令>`，共 160 条，`man --verify` 可自检覆盖是否完整。
+- 内置手册：`man <命令>`，共 161 条，`man --verify` 可自检覆盖是否完整。
 
 ## 许可
 

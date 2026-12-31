@@ -216,7 +216,8 @@ typedef enum {
     CK_CASE,
     CK_FUNCDEF,
     CK_ARITH, /* (( expression )) as a command */
-    CK_COND   /* [[ expression ]] */
+    CK_COND,  /* [[ expression ]] */
+    CK_COPROC /* coproc [NAME] command: bidirectional pipe plus worker thread */
 } cmdkind;
 
 typedef struct case_item {
@@ -240,6 +241,7 @@ typedef struct cmd {
     word *case_word; /* subject of `case` */
     case_item *items;
     arc_str *fn_name;   /* name of a function definition */
+    arc_str *coproc_name; /* name of a coprocess (default COPROC) */
     arc_str *for_var;   /* loop variable of `for` */
     word *for_words; /* `in` list; NULL means "$@" */
     arc_str *arith;     /* `(( expr ))` body, or the header of a C-style `for` */

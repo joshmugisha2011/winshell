@@ -1242,7 +1242,7 @@ token *lex_line(const char *line, char **errmsg) {
                         if (peek(&L) == '-') {
                             tk->target_fd = -1;
                             L.i++;
-                        } else {
+                        } else if (isdigit(peek(&L))) {
                             unsigned v = 0;
                             while (isdigit(peek(&L))) {
                                 unsigned digit = (unsigned)(peek(&L) - '0');
@@ -1254,6 +1254,8 @@ token *lex_line(const char *line, char **errmsg) {
                                 L.i++;
                             }
                             tk->target_fd = (int)v;
+                        } else {
+                            tk->target_fd = -2; /* `>&$fd`: word target */
                         }
                     } else if (peek(&L) == '>') { /* <> read/write */
                         L.i++;
@@ -1275,7 +1277,7 @@ token *lex_line(const char *line, char **errmsg) {
                         if (peek(&L) == '-') {
                             tk->target_fd = -1;
                             L.i++;
-                        } else {
+                        } else if (isdigit(peek(&L))) {
                             unsigned v = 0;
                             while (isdigit(peek(&L))) {
                                 unsigned digit = (unsigned)(peek(&L) - '0');
@@ -1287,6 +1289,8 @@ token *lex_line(const char *line, char **errmsg) {
                                 L.i++;
                             }
                             tk->target_fd = (int)v;
+                        } else {
+                            tk->target_fd = -2; /* `>&$fd`: word target */
                         }
                     } else {
                         tk->rkind = R_OUT;

@@ -407,4 +407,14 @@ nameref（\code{declare -n r=目标}）支持引用链最多 32 层、数组下�
 
 验证方面：与 Git Bash 5.3.15 做 12 组差分，覆盖目标被局部变量遮蔽、引用条目本身被局部遮蔽、多级 nameref 链、目标缺失（有/无局部遮蔽）、\code{declare -gx} 属性声明、无值 \code{declare -g ref}、目标带 \code{-i}/\code{-u} 属性、普通局部变量遮蔽以及循环链；10 组常规语义输出与退出码一致（只读值与循环链的错误文本/前缀有 WinShell 风格差异）。\code{scripts/verify.ps1} 新增 1.3.13 回归块（5 组核心场景），\code{scripts/verify.ps1 -NoBuild} 全部通过（\code{man --verify} 160 条、\code{winshelld --selftest} 6/6）；\code{WS\_MEMCHECK=2}/\code{WS\_ARC=1} 下多组变量/函数工作负载为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, ... 0 bad, 0 cyclic}。\code{man declare}、README、第 12、14 章与回归脚本同步更新；版本统一升为 1.3.13 / 1.3.13.0，安装包与说明书重建并核对体积与摘要。
 
+\subsubsection{第四十二轮：shell coproc 协进程与动态描述符重定向（1.3.14）}
+
+这一轮补齐 shell 核心长期缺少的 \code{coproc} 协进程。\file{parse.c} 增加 \code{CK\_COPROC} 节点与关键字分支：\code{coproc [NAME] 命令 [参数]} 使用默认名 \code{COPROC}；\code{coproc [NAME] \{ 列表; \}}、子 shell \code{( ... )}、\code{if}/\code{while}/\code{for}/\code{case}/\code{((...))}/\code{[[...]]}/函数等复合命令可在前面带自定义 NAME（与 bash 一致：简单命令不能加 NAME，它会被当作命令名执行）；缺少命令或只有空简单命令时在解析期报语法错误并返回 2。
+
+\file{exec.c} 新增 \code{exec\_coproc()}：从 \code{extra\_fds[3..15]} 分配两个空闲槽位，创建两对匿名管道，把父端登记为 \code{NAME[0]}（读协进程 stdout）与 \code{NAME[1]}（写协进程 stdin），并把 \code{NAME\_PID} 与 \code{\$!} 设为工作线程 ID。子端由克隆 shell 的工作线程运行（复用 \code{bgctx}/\code{bg\_thread}，新增 \code{body} 字段执行 \code{cmdlist}），登记为线程型后台作业，因此 \code{jobs}/\code{wait}/\code{kill} 可见；给 \code{coproc} 的复合命令体可包含循环、函数调用、子 shell 与管道。描述符 3..15 最多同时容纳 6 个协进程，超出报 \code{too many coprocesses} 并返回 1。工作线程启动时会清掉克隆中父 shell 已有的高位描述符副本，避免持有其他协进程的管道端而延迟 EOF。
+
+\file{lex.c}/\file{parse.c}/\file{exec.c} 同时支持动态描述符重定向：\code{>\&\$fd} 与 \code{<\&\$fd} 的词法目标不再要求字面数字，而是在重定向生效时展开为十进制数字或 \code{-}，因此 \code{echo hi >\&\$\{COPROC[1]\}}、\code{read -r x <\&\$\{c[0]\}} 等写法可用；非数字目标报 \code{ambiguous redirect} 并返回 1。\file{builtins.c} 的 \code{read} 增加 \code{-u FD}（含 \code{-uFD} 连写；0 为标准输入，3..15 走 \code{extra\_fds}），缺参返回 2、非法或已关闭描述符返回 1。\file{fs.c} 的 \code{cat} 每写一个块就刷新输出，使 \code{coproc cat} 与长生命周期管道能流式往返；\file{main.c} 的 \code{shell\_free()} 先关闭父 shell 的持久高位描述符再等待后台线程，避免退出时协进程阻塞在 stdin 上等待超时。
+
+验证方面：与 Git Bash 5.3.15 对拍匿名 \code{coproc cat} 往返、\code{read -u}、\code{\$COPROC\_PID = \$!}、两个命名协进程交错读写、函数/子 shell 体与 EOF 返回 1，共 10 行输出与退出码逐字一致；另测 6 个协进程上限与第 7 个报错、外部程序命令、管道体、缺失命令语法错误、\code{read -u} 缺参/坏描述符与动态目标非数字错误。\code{scripts/verify.ps1} 新增 1.3.14 回归块；\code{scripts/verify.ps1 -NoBuild} 全部通过（\code{man --verify} 161 条、\code{winshelld --selftest} 6/6）；\code{WS\_MEMCHECK=2}/\code{WS\_ARC=1} 下协进程工作负载为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, ... 0 bad, 0 cyclic}。\code{man coproc}/\code{man read}/\code{man exec}/\code{man sh}、README、第 12、14 章与回归脚本同步更新；版本统一升为 1.3.14 / 1.3.14.0，安装包与说明书重建并核对体积与摘要。
+
 % ================================================================ 第 7 章

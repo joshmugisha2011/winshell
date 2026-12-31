@@ -751,7 +751,30 @@ static int apply_redirects(shell *sh, redirect *r, HANDLE *in, HANDLE *out, HAND
                            ? expand_word_single(sh, r->target)
                            : NULL;
         if (r->kind == R_DUP) {
-            if (r->target_fd < 0) { /* `N>&-` / `N<&-`：关掉这个描述符 */
+            int tfd = r->target_fd;
+            if (tfd == -2) {
+                /* `>&$fd` / `<&$fd`: expand the word and accept a decimal fd
+                   number or `-` (close). */
+                if (!target || !*target) {
+                    errf("winshell: %s: ambiguous redirect\n", target ? target : "");
+                    if (target) xfree(target);
+                    return -1;
+                }
+                if (strcmp(target, "-") == 0) {
+                    tfd = -1;
+                } else {
+                    char *end = NULL;
+                    errno = 0;
+                    long v = strtol(target, &end, 10);
+                    if (errno || !end || *end || v < 0 || v > 100000) {
+                        errf("winshell: %s: ambiguous redirect\n", target);
+                        xfree(target);
+                        return -1;
+                    }
+                    tfd = (int)v;
+                }
+            }
+            if (tfd < 0) { /* `N>&-` / `N<&-`：关掉这个描述符 */
                 if (r->fd >= 3 && r->fd < 16) {
                     if (!persist_extra) extra_save(sh, r->fd, saved_extra, extra_mask);
                     extra_close(sh, r->fd);
@@ -776,13 +799,13 @@ static int apply_redirects(shell *sh, redirect *r, HANDLE *in, HANDLE *out, HAND
                 continue;
             }
             HANDLE src = NULL;
-            if (r->target_fd == 0) src = *in;
-            else if (r->target_fd == 1) src = *out;
-            else if (r->target_fd == 2) src = *err;
-            else if (r->target_fd >= 3 && r->target_fd < 16) src = extra_raw(sh, r->target_fd);
+            if (tfd == 0) src = *in;
+            else if (tfd == 1) src = *out;
+            else if (tfd == 2) src = *err;
+            else if (tfd >= 3 && tfd < 16) src = extra_raw(sh, tfd);
             if (!src) {
-                if (r->target_fd >= 3) {
-                    errf("winshell: %d: Bad file descriptor\n", r->target_fd);
+                if (tfd >= 3) {
+                    errf("winshell: %d: Bad file descriptor\n", tfd);
                     if (target) xfree(target);
                     return -1;
                 }
@@ -1964,6 +1987,8 @@ static int run_case(shell *sh, cmd *c, HANDLE in, HANDLE outh, HANDLE errh) {
     return status;
 }
 
+static int exec_coproc(shell *sh, cmd *c, HANDLE errh);
+
 static int exec_compound(shell *sh, cmd *c, HANDLE in, HANDLE outh, HANDLE errh) {
     procsub *ps_mark = sh->procsubs;
     opened_files of = of_new();
@@ -1982,6 +2007,9 @@ static int exec_compound(shell *sh, cmd *c, HANDLE in, HANDLE outh, HANDLE errh)
     switch (c->kind) {
     case CK_SUBSHELL:
         status = run_subshell_io(sh, c->sub, rin, rout, rerr);
+        break;
+    case CK_COPROC:
+        status = exec_coproc(sh, c, rerr);
         break;
     case CK_GROUP:
         status = run_list_io(sh, c->sub, rin, rout, rerr);
@@ -2045,6 +2073,7 @@ typedef struct {
     shell *child;      /* strong: snapshot cloned by the parent before spawn */
     pipeline *pl;      /* strong: the AST slice this job runs */
     cmdlist *owner;    /* strong: keeps the surrounding list alive until the end */
+    cmdlist *body;     /* strong: coproc command list (runs instead of pl) */
     ws_handle *in, *out, *err;
     arc_flag *cancel;  /* shared with the job; `kill` flips it */
     job *job;          /* strong: the job record this thread reports into */
@@ -2156,7 +2185,7 @@ static DWORD WINAPI bg_thread(LPVOID param) {
         shell *saved_shell = g_shell;
         g_shell = child;
         ws_set_current_job(b->job);
-        job_status = exec_pipeline(child, b->pl);
+        job_status = b->body ? exec_cmdlist(child, b->body) : exec_pipeline(child, b->pl);
         ws_set_current_job(NULL);
         io_flush(&io);
         io_free(&io);
@@ -2184,6 +2213,7 @@ static DWORD WINAPI bg_thread(LPVOID param) {
     }
     pipeline_free(b->pl);
     cmdlist_free(b->owner);
+    if (b->body) cmdlist_free(b->body);
     if (b->child) shell_clone_free(b->child);
     wh_release(b->in);
     wh_release(b->out);
@@ -2213,12 +2243,126 @@ void ws_bg_abandon_job(job *j) {
     }
     pipeline_free(b->pl);
     cmdlist_free(b->owner);
+    if (b->body) cmdlist_free(b->body);
     if (b->child) shell_clone_free(b->child);
     wh_release(b->in);
     wh_release(b->out);
     wh_release(b->err);
     arc_release(b->cancel);
     xfree(b);
+}
+
+/* `coproc [NAME] command`: two anonymous pipes connect the parent shell to a
+   worker thread running a cloned shell.  The parent keeps the read end of the
+   child's stdout in `NAME[0]` and the write end of its stdin in `NAME[1]`;
+   both live in extra_fds (3..15) so ordinary redirections, `read -u` and
+   `exec N>&-` work on them.  The worker receives the opposite ends and is
+   registered as a thread-backed background job so `wait` / `jobs` see it. */
+static int exec_coproc(shell *sh, cmd *c, HANDLE errh) {
+    if (!c->sub) return 1;
+    int fd_read = -1, fd_write = -1;
+    for (int i = 3; i < 16; i++) {
+        if (sh->extra_fds[i]) continue;
+        if (fd_read < 0) fd_read = i;
+        else { fd_write = i; break; }
+    }
+    if (fd_read < 0 || fd_write < 0) {
+        errf("winshell: coproc: too many coprocesses\n");
+        return 1;
+    }
+    HANDLE in_rd = INVALID_HANDLE_VALUE, in_wr = INVALID_HANDLE_VALUE;
+    HANDLE out_rd = INVALID_HANDLE_VALUE, out_wr = INVALID_HANDLE_VALUE;
+    if (!CreatePipe(&in_rd, &in_wr, NULL, 0)) {
+        ws_seterr_from_win32(GetLastError());
+        errf("winshell: coproc: %s\n", ws_strerror());
+        return 1;
+    }
+    if (!CreatePipe(&out_rd, &out_wr, NULL, 0)) {
+        DWORD e = GetLastError();
+        CloseHandle(in_rd);
+        CloseHandle(in_wr);
+        ws_seterr_from_win32(e);
+        errf("winshell: coproc: %s\n", ws_strerror());
+        return 1;
+    }
+    /* Clone before the new descriptor slots are published, and drop copies of
+       the parent's other high descriptors so this worker never keeps another
+       coprocess's pipe ends alive past their owner's close. */
+    shell *child = shell_clone(sh);
+    for (int i = 3; i < 16; i++) {
+        wh_release(child->extra_fds[i]);
+        child->extra_fds[i] = NULL;
+    }
+    bgctx *b = XNEW(bgctx);
+    b->body = (cmdlist *)arc_retain_as(cmdlist, c->sub);
+    b->in = wh_own(in_rd);
+    in_rd = INVALID_HANDLE_VALUE;
+    b->out = wh_own(out_wr);
+    out_wr = INVALID_HANDLE_VALUE;
+    HANDLE edup = dup_any(errh);
+    if (!edup) {
+        wh_release(b->in);
+        wh_release(b->out);
+        cmdlist_free(b->body);
+        shell_clone_free(child);
+        xfree(b);
+        CloseHandle(in_wr);
+        CloseHandle(out_rd);
+        errf("winshell: coproc: cannot duplicate stderr handle\n");
+        return 1;
+    }
+    b->err = wh_own(edup);
+    b->cancel = aflag_new(0);
+    b->child = child;
+    arc_release(child->cancel);
+    child->cancel = arc_retain_as(arc_flag, b->cancel);
+    job *j = job_add(sh, 0, NULL, "coproc");
+    j->is_thread = 1;
+    HANDLE jo = CreateJobObjectW(NULL, NULL);
+    if (jo) j->job_obj = wh_own(jo);
+    j->cancel = arc_retain_as(arc_flag, b->cancel);
+    j->thread_ctx = b;
+    b->job = arc_retain_as(job, j);
+    bg_enter();
+    HANDLE th = CreateThread(NULL, 0, bg_thread, b, 0, NULL);
+    if (!th) {
+        DWORD e = GetLastError();
+        bg_leave();
+        b->job = NULL;
+        j->thread_ctx = NULL;
+        arc_release(j);
+        job_unlink(sh, j);
+        cmdlist_free(b->body);
+        shell_clone_free(child);
+        wh_release(b->in);
+        wh_release(b->out);
+        wh_release(b->err);
+        arc_release(b->cancel);
+        xfree(b);
+        CloseHandle(in_wr);
+        CloseHandle(out_rd);
+        ws_seterr_from_win32(e);
+        errf("winshell: coproc: %s\n", ws_strerror());
+        return 1;
+    }
+    j->pid = GetThreadId(th);
+    j->proc = wh_own(th);
+    sh->last_bg_pid = (int)j->pid;
+    sh->extra_fds[fd_read] = wh_own(out_rd);
+    sh->extra_fds[fd_write] = wh_own(in_wr);
+    const char *nm = c->coproc_name ? astr_cstr(c->coproc_name) : "COPROC";
+    char key[256], val[64];
+    snprintf(val, sizeof val, "%d", fd_read);
+    snprintf(key, sizeof key, "%s[0]", nm);
+    shell_var_assign(sh, key, val, 0, 0);
+    snprintf(val, sizeof val, "%d", fd_write);
+    snprintf(key, sizeof key, "%s[1]", nm);
+    shell_var_assign(sh, key, val, 0, 0);
+    snprintf(val, sizeof val, "%lu", (unsigned long)j->pid);
+    snprintf(key, sizeof key, "%s_PID", nm);
+    var_set_exported(&sh->vars, key, val, 0);
+    sh->last_status = 0;
+    return 0;
 }
 
 int exec_cmdlist(shell *sh, cmdlist *l) {

@@ -325,6 +325,64 @@ if ($LASTEXITCODE -ne 0 -or ($gDeclareOut -replace "`r`n", "`n") -ne $gDeclareEx
     throw "declare -g shadowed nameref regression failed: exit=$LASTEXITCODE output=$gDeclareOut"
 }
 
+Write-Host '[verify] shell coproc + read -u + dynamic fd redirect (1.3.14)' -ForegroundColor Cyan
+$coprocCmd = @'
+coproc cat
+echo hello >&${COPROC[1]}
+read -r r <&${COPROC[0]}
+echo "r1=$r"
+echo again >&${COPROC[1]}
+read -u ${COPROC[0]} r
+echo "r2=$r"
+[ "$COPROC_PID" = "$!" ]; echo "pid=$?"
+eval "exec ${COPROC[1]}>&-"
+wait; echo "w=$?"
+coproc a { while read -r l; do echo "A:$l"; done; }
+coproc b { while read -r l; do echo "B:$l"; done; }
+echo one >&${a[1]}; echo two >&${b[1]}
+read -r ra <&${a[0]}; read -r rb <&${b[0]}
+echo "$ra|$rb"
+echo three >&${a[1]}; read -u ${a[0]} ra; echo "$ra"
+eval "exec ${a[1]}>&- ${b[1]}>&-"
+wait; echo "mw=$?"
+greet(){ read -r who; echo "hi $who"; }
+coproc gf { greet; }
+echo bob >&${gf[1]}; read -r x <&${gf[0]}; echo "$x"
+eval "exec ${gf[1]}>&-"; wait
+coproc ee { :; }
+read -r z <&${ee[0]}; echo "eof=$?"
+wait
+coproc ss ( echo sub; )
+read -r z <&${ss[0]}; echo "$z"; wait
+'@
+$coprocFile = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_coproc_verify_$PID.sh")
+try {
+    [IO.File]::WriteAllText($coprocFile, $coprocCmd, (New-Object Text.UTF8Encoding($false)))
+    $coprocOut = (& $shell $coprocFile 2>&1 | Out-String).Trim()
+    $coprocExpected = @('r1=hello','r2=again','pid=0','w=0','A:one|B:two','A:three','mw=0','hi bob','eof=1','sub') -join "`n"
+    if ($LASTEXITCODE -ne 0 -or ($coprocOut -replace "`r`n", "`n") -ne $coprocExpected) {
+        throw "shell coproc regression failed: exit=$LASTEXITCODE output=$coprocOut"
+    }
+} finally {
+    Remove-Item -LiteralPath $coprocFile -Force -ErrorAction SilentlyContinue
+}
+$coprocBadSyntax = (& $shell -c 'coproc' 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 2 -or $coprocBadSyntax -notmatch 'syntax error') {
+    throw "coproc empty syntax check failed: exit=$LASTEXITCODE output=$coprocBadSyntax"
+}
+$readBadU = (& $shell -c 'read -u' 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 2 -or $readBadU -notmatch 'option requires an argument') {
+    throw "read -u missing argument check failed: exit=$LASTEXITCODE output=$readBadU"
+}
+$readClosed = (& $shell -c 'read -u 9 x' 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 1 -or $readClosed -notmatch 'invalid file descriptor') {
+    throw "read -u closed fd check failed: exit=$LASTEXITCODE output=$readClosed"
+}
+$dynBad = (& $shell -c 'echo hi >&nope' 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 1 -or $dynBad -notmatch 'ambiguous redirect') {
+    throw "dynamic fd redirect error check failed: exit=$LASTEXITCODE output=$dynBad"
+}
+
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

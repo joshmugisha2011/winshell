@@ -216,6 +216,17 @@ void shell_init(shell *sh, int interactive) {
 
 void shell_free(shell *sh) {
     if (!sh) return;
+    /* Close persistent high descriptors before joining workers: a coprocess
+       blocked on stdin observes EOF only when the parent's write end closes,
+       and `exec > >(...)` consumers need the same signal.  Background workers
+       keep their own duplicated handles, so closing the parent's copies is
+       safe while they run. */
+    for (int i = 0; i < 16; i++) {
+        if (sh->extra_fds[i]) {
+            wh_release(sh->extra_fds[i]);
+            sh->extra_fds[i] = NULL;
+        }
+    }
     /* A background job keeps a pointer to its cancel flag owned by the job
        object.  Freeing the shell (and therefore its job chain) while the
        thread is still reading that flag is a use-after-free.  Wait for the
@@ -240,16 +251,10 @@ void shell_free(shell *sh) {
         }
     }
     /* Process-substitution workers own cloned shells and may still be blocked
-       in ConnectNamedPipe or running the inner command.  Close persistent
-       `exec > >(...)` client handles first so their consumers observe EOF,
-       then stop and join all workers before the ARC graph is released;
-       otherwise worker threads would read freed handles after shell teardown. */
-    for (int i = 0; i < 16; i++) {
-        if (sh->extra_fds[i]) {
-            wh_release(sh->extra_fds[i]);
-            sh->extra_fds[i] = NULL;
-        }
-    }
+       in ConnectNamedPipe or running the inner command.  Persistent client
+       handles were already closed above so their consumers observe EOF; now
+       stop and join all workers before the ARC graph is released, otherwise
+       worker threads would read freed handles after shell teardown. */
     procsub_cleanup_all(sh);
     /* one release: the destructor frees the payload and the runtime releases
        the owned job chain, closing every process handle on the way */

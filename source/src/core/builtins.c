@@ -2252,10 +2252,31 @@ BI(bi_read) {
     const char *aname = NULL;
     int limit = 0;
     int delim = '\n';
+    int ufd = 0, have_u = 0;
     for (; argi < argc; argi++) {
         if (strcmp(argv[argi], "-r") == 0) raw = 1;
         else if (strcmp(argv[argi], "-s") == 0) { /* silent: nothing to echo */ }
-        else if (strcmp(argv[argi], "-p") == 0 && argi + 1 < argc) prompt = argv[++argi];
+        else if (strcmp(argv[argi], "-u") == 0) {
+            if (argi + 1 >= argc) {
+                errf("read: -u: option requires an argument\n");
+                return 2;
+            }
+            long v = 0;
+            if (parse_long(argv[++argi], &v) != 0 || v < 0 || v > 100000) {
+                errf("read: %s: invalid file descriptor\n", argv[argi]);
+                return 1;
+            }
+            ufd = (int)v;
+            have_u = 1;
+        } else if (strncmp(argv[argi], "-u", 2) == 0 && argv[argi][2]) {
+            long v = 0;
+            if (parse_long(argv[argi] + 2, &v) != 0 || v < 0 || v > 100000) {
+                errf("read: %s: invalid file descriptor\n", argv[argi] + 2);
+                return 1;
+            }
+            ufd = (int)v;
+            have_u = 1;
+        } else if (strcmp(argv[argi], "-p") == 0 && argi + 1 < argc) prompt = argv[++argi];
         else if (strcmp(argv[argi], "-a") == 0 && argi + 1 < argc) aname = argv[++argi];
         else if (strncmp(argv[argi], "-a", 2) == 0 && argv[argi][2]) aname = argv[argi] + 2;
         else if (strcmp(argv[argi], "-n") == 0 && argi + 1 < argc) limit = atoi(argv[++argi]);
@@ -2272,10 +2293,22 @@ BI(bi_read) {
         errout(prompt);
         io_flush(ws_io);
     }
+    HANDLE rh = ws_io->in;
+    if (have_u) {
+        if (ufd == 0) rh = ws_io->in;
+        else if (ufd == 1) rh = ws_io->outh;
+        else if (ufd == 2) rh = ws_io->errh;
+        else if (ufd >= 3 && ufd < 16) rh = sh->extra_fds[ufd] ? wh_raw(sh->extra_fds[ufd]) : NULL;
+        else rh = NULL;
+        if (!rh) {
+            errf("read: %d: invalid file descriptor\n", ufd);
+            return 1;
+        }
+    }
     strbuf line;
     sb_init(&line);
     int terminated = 0;
-    int got = read_raw_line_ex(ws_io->in, &line, delim, limit, &terminated);
+    int got = read_raw_line_ex(rh, &line, delim, limit, &terminated);
     if (delim == '\n') {
         while (line.len && line.data[line.len - 1] == '\r') line.data[--line.len] = 0;
     }
@@ -2288,7 +2321,7 @@ BI(bi_read) {
         line.data[--line.len] = 0;
         if (!terminated) break; /* EOF 结尾的单个续行反斜杠：丢弃反斜杠，状态仍为失败 */
         int term2 = 0;
-        int got2 = read_raw_line_ex(ws_io->in, &line, delim, 0, &term2);
+        int got2 = read_raw_line_ex(rh, &line, delim, 0, &term2);
         if (delim == '\n') {
             while (line.len && line.data[line.len - 1] == '\r') line.data[--line.len] = 0;
         }

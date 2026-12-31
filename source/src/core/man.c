@@ -990,8 +990,8 @@ static const ws_doc g_docs[] = {
  "在 Winshell 自身的私有副本里执行脚本：脚本里的变量、cd、函数都影响不到调用者，退出码照常返回。",
  "  -c  后面跟一段脚本文本\n"
  "  -e -i -x -u -v -n  接受但不改变选项状态（当前实现固定为非交互、无 errexit）",
- "不是 bash：没有作业控制、没有 trap、没有 coprocess；子 shell 是同一进程里的状态副本而不是 fork，"
- "因此脚本无法感知独立 PID。",
+ "不是 bash：没有 trap 与 POSIX 信号；子 shell 是同一进程里的状态副本而不是 fork，"
+ "因此脚本无法感知独立 PID。作业控制与 coproc 在私有副本中同样可用。",
  "winshell(1) eval(1)"},
 
 /* ------------------------------------------------------------ 自身与内建 35 */
@@ -1232,10 +1232,11 @@ static const ws_doc g_docs[] = {
  NULL, NULL, "test(1)"},
 
 {"read", "读入一行到变量",
- "read [-rs] [-p 提示] [-n 上限] [-d 定界符] [变量...]",
+ "read [-rs] [-u FD] [-p 提示] [-n 上限] [-d 定界符] [变量...]",
  "从标准输入读到定界符（默认换行），按 IFS 切分到各变量；不给变量名时整行写入 REPLY。",
  "  -r  不处理反斜杠转义\n"
  "  无 -r 时，行尾奇数个反斜杠会把反斜杠与换行吃掉并继续读下一行（续行）\n"
+ "  -u FD  从描述符 FD 读（0 为标准输入；3..15 为 exec/coproc 打开的高位描述符）\n"
  "  -p  先向 stderr 输出提示\n"
  "  -n N  最多读 N 个字符  -d C  用字符 C 代替换行作定界符\n"
  "  -s  静默（接受，不回显）",
@@ -1250,8 +1251,26 @@ static const ws_doc g_docs[] = {
 {"exec", "替换当前 shell",
  "exec [命令 [参数...]]",
  "带命令时用指定命令替换当前 shell；不带命令时只保留重定向，永久改变当前 shell 的标准流。",
- "  exec >文件 2>&1  重定向当前 shell 本身；fd>=3 的重定向失败会报错而不是回退到 NUL",
+ "  exec >文件 2>&1  重定向当前 shell 本身；fd>=3 的重定向失败会报错而不是回退到 NUL\n"
+ "  N>&- / N<&-  关闭描述符；>&$fd 之类带变量的目标在重定向生效时展开为数字或 -",
  "带命令时本进程映像被替换（由子进程执行并退出）；不带命令只改重定向。", "eval(1)"},
+
+{"coproc", "创建双向管道协进程",
+ "coproc [NAME] 命令 [参数...]\n"
+ "coproc [NAME] { 列表; }",
+ "创建协进程：命令在后台工作线程中运行，标准输入/输出接到两条匿名管道；\n"
+ "父 shell 通过 NAME[0]（读子进程输出）和 NAME[1]（写子进程输入）访问，默认名 COPROC。",
+ "  NAME[0]  父 shell 读取协进程 stdout 的描述符（3..15）\n"
+ "  NAME[1]  父 shell 写入协进程 stdin 的描述符\n"
+ "  NAME_PID  协进程的工作线程 ID（同时设为 $!）\n"
+ "  只有 NAME 后接复合命令（{ }、( )、if/while/until/for/case 等）时才识别为名称；\n"
+ "  coproc 命令 参数 使用默认名 COPROC（与 bash 一致）",
+ "典型用法：coproc mycp { while read -r l; do echo \"got:$l\"; done; }；\n"
+ "写：echo hi >&${mycp[1]}；读：read -r x <&${mycp[0]} 或 read -u ${mycp[0]} x；\n"
+ "关闭写端：eval \"exec ${mycp[1]}>&-\"。\n"
+ "协进程是同一进程内的克隆 shell 线程，不是独立 PID；最多同时 6 个（描述符 3..15 每对占两个），超出报 too many coprocesses。\n"
+ "工作线程不继承父 shell 已有的高位描述符（3..15），只保留标准流与自身管道。",
+ "jobs(1) wait(1) exec(1) read(1)"},
 
 {"exit", "退出 shell",
  "exit [状态码]",

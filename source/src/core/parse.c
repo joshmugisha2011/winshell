@@ -56,6 +56,7 @@ static void cmd_scan(hnd self, arc_visit_fn visit, void *ctx) {
     if (c->items) visit((hnd)c->items, ctx);
     if (c->for_words) visit((hnd)c->for_words, ctx);
     if (c->fn_name) visit((hnd)c->fn_name, ctx);
+    if (c->coproc_name) visit((hnd)c->coproc_name, ctx);
     if (c->for_var) visit((hnd)c->for_var, ctx);
     if (c->arith) visit((hnd)c->arith, ctx);
     if (c->cond_expr) visit((hnd)c->cond_expr, ctx);
@@ -245,6 +246,17 @@ static cmd *parse_simple(token **p, char **err) {
             if (t->rkind == R_HEREDOC) {
                 if (t->heredoc) r->heredoc = arc_retain_as(arc_str, t->heredoc);
                 r->hd_quoted = t->hd_quoted;
+            } else if (t->rkind == R_DUP && t->target_fd == -2) {
+                /* `>&$fd` / `<&$fd`: the descriptor number comes from a word
+                   expanded when the redirection is applied. */
+                if (!*p || (*p)->type != T_WORD) {
+                    set_err(err, "syntax error near unexpected token `newline'");
+                    arc_release(r);
+                    break;
+                }
+                r->target = (*p)->w;
+                (*p)->w = NULL;
+                *p = (*p)->next;
             } else if (t->rkind == R_DUP) {
                 r->target = NULL;
             } else {
@@ -282,6 +294,7 @@ static cmd *parse_simple(token **p, char **err) {
 /* 解析单条命令：函数定义、复合命令、简单命令三选一，按首 token 判定。
  * 这是优先级链的最底层，任何无法识别的 token 都在这里报错。
  */
+static cmd *parse_compound(token **p, char **err);
 static cmd *parse_command(token **p, char **err) {
     token *t = *p;
     if (!t) return parse_simple(p, err);
@@ -331,6 +344,41 @@ static cmd *parse_command(token **p, char **err) {
     if (tok_kw(t, "until")) return NULL;
     if (tok_kw(t, "for")) return NULL;
     if (tok_kw(t, "case")) return NULL;
+    if (tok_kw(t, "coproc")) {
+        *p = t->next;
+        cmd *c = cmd_new();
+        c->kind = CK_COPROC;
+        char nm[128] = "COPROC";
+        /* Bash only accepts NAME before a compound command; `coproc cmd arg`
+           uses the default COPROC name. */
+        if (*p && (*p)->type == T_WORD && (*p)->w && (*p)->w->segs &&
+            (*p)->w->segs->kind == SEG_LIT && !(*p)->w->segs->quoted &&
+            !(*p)->w->segs->next) {
+            const char *lit = astr_cstr((*p)->w->segs->text);
+            token *n = (*p)->next;
+            int ok = lit[0] && !isdigit((unsigned char)lit[0]) && strlen(lit) < sizeof nm;
+            for (const char *q = lit; ok && *q; q++)
+                if (!isalnum((unsigned char)*q) && *q != '_') ok = 0;
+            if (ok && n && (n->type == T_LBRACE || n->type == T_LPAREN ||
+                            tok_kw(n, "if") || tok_kw(n, "while") || tok_kw(n, "until") ||
+                            tok_kw(n, "for") || tok_kw(n, "case") || tok_kw(n, "function") ||
+                            n->type == T_ARITH || n->type == T_COND)) {
+                snprintf(nm, sizeof nm, "%s", lit);
+                *p = n;
+            }
+        }
+        c->coproc_name = astr_new(nm);
+        cmd *body = parse_compound(p, err);
+        if (!body) body = parse_command(p, err);
+        if (!body || (body->kind == CK_SIMPLE && body->argc == 0 && !body->assigns &&
+                      !body->redirs)) {
+            if (body) arc_release(body);
+            set_err(err, "syntax error near unexpected token `coproc'");
+        } else {
+            c->sub = wrap_single(body);
+        }
+        return c;
+    }
     if (tok_kw(t, "then") || tok_kw(t, "fi") || tok_kw(t, "done") || tok_kw(t, "esac") ||
         tok_kw(t, "do") || tok_kw(t, "elif") || tok_kw(t, "else")) {
         set_err(err, "syntax error near unexpected reserved word");
