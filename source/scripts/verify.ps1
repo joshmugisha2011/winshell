@@ -304,6 +304,19 @@ try {
     Remove-Item -LiteralPath $awkNestedFile -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host '[verify] awk bidirectional |& coprocesses (1.3.12)' -ForegroundColor Cyan
+$awkCoprocProg = 'BEGIN { c1 = "while read x; do echo \"A:$x\"; done"; c2 = "while read x; do echo \"B:$x\"; done"; print "one" |& c1; print "two" |& c2; c2 |& getline r2; print r2; c1 |& getline r1; print r1; print "more" |& c1; c1 |& getline r; print r; print close(c1), close(c2); print "again" |& c1; c1 |& getline r; print r; print close(c1) }'
+$awkCoprocOut = (& $shell -c "awk '$awkCoprocProg'" 2>&1 | Out-String).Trim()
+$awkCoprocExpected = @('B:two','A:one','A:more','0 0','A:again','0') -join "`n"
+if ($LASTEXITCODE -ne 0 -or ($awkCoprocOut -replace "`r`n", "`n") -ne $awkCoprocExpected) {
+    throw "awk |& coprocess regression failed: exit=$LASTEXITCODE output=$awkCoprocOut"
+}
+$awkCoprocEofProg = 'BEGIN { c = "echo hello"; c |& getline x; print "x=" x; print "eof=" (c |& getline y); print close(c) }'
+$awkCoprocEofOut = (& $shell -c "awk '$awkCoprocEofProg'" 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or ($awkCoprocEofOut -replace "`r`n", "`n") -ne "x=hello`neof=0`n0") {
+    throw "awk |& coprocess EOF regression failed: exit=$LASTEXITCODE output=$awkCoprocEofOut"
+}
+
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

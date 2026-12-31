@@ -353,8 +353,10 @@ static const ws_doc g_docs[] = {
  "    a[i,j] 分开存放；子数组可传给函数形参、split/match 第三参数与 getline 目标\n"
  "  sub/gsub 替换、split(s,a,sep) 切分（省略 sep 用 FS），$0..$NF 可作左值\n"
  "  getline 主输入、getline var、getline < 文件、getline var < 文件、\n"
- "    cmd | getline [var]；成功/EOF/出错返回 1/0/-1，文件出错置 ERRNO\n"
- "  print/printf 可写 > 文件、>> 文件、| \"命令\"；close(表达式) 关闭并等待\n"
+ "    cmd | getline [var]、cmd |& getline [var]；成功/EOF/出错返回 1/0/-1，\n"
+ "    文件出错置 ERRNO\n"
+ "  print/printf 可写 > 文件、>> 文件、| \"命令\"、|& \"命令\"；同一命令的\n"
+ "    |& 读写复用同一双向协进程；close(表达式) 关闭文件/管道/协进程并等待回收\n"
  "  function/func 名(参数,...){ ... }，return [表达式]；多于实参的形参是局部\n"
  "    变量（标量或数组），数组参数按名传递，支持递归与 return 空值\n"
  "  system(cmd) 同步执行命令（经当前 winshell -c）并返回退出码\n"
@@ -370,7 +372,7 @@ static const ws_doc g_docs[] = {
  "结束输入）；文件打不开时以状态 2 终止且不执行 END。\n"
  "整数 print 用十进制（如 1250025000 不写成 1.25002e+09），非整数用 %.6g。\n"
  "管道子命令与 system() 由当前 winshell -c 执行，可直接调用内建命令与 applet。\n"
- "仍不支持：|& 协进程。可空正则 RS（如 a*）会忽略零长匹配，只按非空匹配切分。",
+ "可空正则 RS（如 a*）会忽略零长匹配，只按非空匹配切分；多协进程可并存并按命令名 close。",
  "grep(1) sed(1) cut(1) sort(1)"},
 
 {"sed", "流编辑器",

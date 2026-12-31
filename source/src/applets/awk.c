@@ -103,13 +103,23 @@ typedef struct {
     int eof;
 } ain_pipe;
 
-/* print/printf 重定向目标：普通文件（> 或 >>）或管道（|）。 */
+/* print/printf 重定向目标：普通文件（> 或 >>）、管道（|）或协进程（|&）。 */
 typedef struct {
     char *name;
     int is_pipe;
     HANDLE h;
     HANDLE proc;
 } aout;
+
+/* cmd |& getline / print |& cmd 的双向协进程：同一子进程的 stdin/stdout 两个管道。 */
+typedef struct {
+    char *name;
+    HANDLE in_wr;  /* awk 写入子进程 stdin */
+    HANDLE out_rd; /* awk 读取子进程 stdout */
+    HANDLE proc;
+    awk_reader r;
+    int eof;
+} acoproc;
 
 /* 函数调用栈的数组别名：函数形参 a 绑定到调用方的实际数组名。 */
 typedef struct aalias {
@@ -133,6 +143,8 @@ static ain_pipe *g_inpipes;
 static size_t g_ninpipes;
 static aout *g_aouts;
 static size_t g_naouts;
+static acoproc *g_coprocs;
+static size_t g_ncoprocs;
 static main_input g_main;
 static char **g_fields;
 static int g_nf;
@@ -471,6 +483,7 @@ static int lvalue_resolve_chain(const char *base, const char *const *keys, size_
                                 char **arr_out, char **key_out, int create);
 static aval lvalue_get_chain(const char *name, const char *const *keys, size_t nkeys);
 static void lvalue_set_chain(const char *name, const char *const *keys, size_t nkeys, aval v);
+static aval awk_getline_from_coproc(const char *cmd, aparse *ps);
 static aval call_user_func(afunc *fn, aparse *ps);
 
 /* ------------------------------------------------------------ streams/io */
@@ -1134,6 +1147,102 @@ static int awk_read_pipe_line(const char *cmd, strbuf *line, int *status) {
     return rr;
 }
 
+/* ------------------------------------------------------- awk |& coprocess */
+
+static acoproc *acoproc_get(const char *name, int create, int *status) {
+    for (size_t i = 0; i < g_ncoprocs; i++)
+        if (strcmp(g_coprocs[i].name, name) == 0) return &g_coprocs[i];
+    if (!create) return NULL;
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE in_rd = NULL, in_wr = NULL, out_rd = NULL, out_wr = NULL;
+    if (!CreatePipe(&in_rd, &in_wr, &sa, 0)) {
+        if (status) *status = 1;
+        return NULL;
+    }
+    if (!CreatePipe(&out_rd, &out_wr, &sa, 0)) {
+        CloseHandle(in_rd);
+        CloseHandle(in_wr);
+        if (status) *status = 1;
+        return NULL;
+    }
+    SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
+    int st = 0;
+    HANDLE proc = awk_spawn_pipe_child(name, in_rd, out_wr, &st);
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+    if (!proc) {
+        CloseHandle(in_wr);
+        CloseHandle(out_rd);
+        if (status) *status = st ? st : 1;
+        return NULL;
+    }
+    g_coprocs = (acoproc *)xrealloc(g_coprocs, (g_ncoprocs + 1) * sizeof(acoproc));
+    acoproc *cp = &g_coprocs[g_ncoprocs++];
+    memset(cp, 0, sizeof(*cp));
+    cp->name = xstrdup(name);
+    cp->in_wr = in_wr;
+    cp->out_rd = out_rd;
+    cp->proc = proc;
+    awk_reader_init(&cp->r, out_rd);
+    if (status) *status = 0;
+    return cp;
+}
+
+static void acoproc_close_at(size_t idx, int wait_child) {
+    if (idx >= g_ncoprocs) return;
+    acoproc *cp = &g_coprocs[idx];
+    if (cp->in_wr) {
+        CloseHandle(cp->in_wr);
+        cp->in_wr = NULL;
+    }
+    awk_reader_free(&cp->r);
+    if (cp->out_rd) {
+        CloseHandle(cp->out_rd);
+        cp->out_rd = NULL;
+    }
+    if (cp->proc) {
+        if (wait_child) WaitForSingleObject(cp->proc, INFINITE);
+        CloseHandle(cp->proc);
+        cp->proc = NULL;
+    }
+    xfree(cp->name);
+    g_coprocs[idx] = g_coprocs[--g_ncoprocs];
+}
+
+static int acoproc_write(const char *name, const char *data, size_t len, int *status) {
+    acoproc *cp = acoproc_get(name, 1, status);
+    if (!cp) return -1;
+    if (len && awk_write_handle(cp->in_wr, data, len) < 0) {
+        if (status) *status = -1;
+        return -1;
+    }
+    if (status) *status = 0;
+    return 0;
+}
+
+static int awk_read_coproc_line(const char *cmd, strbuf *line, int *status) {
+    acoproc *cp = acoproc_get(cmd, 1, status);
+    if (!cp) {
+        if (status) *status = 1;
+        return -1;
+    }
+    if (cp->eof) return 0;
+    int rr = awk_reader_line(&cp->r, line);
+    if (rr == 0) cp->eof = 1;
+    return rr;
+}
+
+static void awk_close_all_coprocs(void) {
+    while (g_ncoprocs > 0) acoproc_close_at(g_ncoprocs - 1, 1);
+    xfree(g_coprocs);
+    g_coprocs = NULL;
+    g_ncoprocs = 0;
+}
+
 /* --------------------------------------------------------------- outputs */
 
 static aout *aout_get(const char *name, int is_pipe, int append, int *status) {
@@ -1268,6 +1377,15 @@ static int awk_close_name(const char *name) {
     while (i < g_ninpipes) {
         if (strcmp(g_inpipes[i].name, name) == 0) {
             ain_pipe_close_at(i, 1);
+            found = 1;
+        } else {
+            i++;
+        }
+    }
+    i = 0;
+    while (i < g_ncoprocs) {
+        if (strcmp(g_coprocs[i].name, name) == 0) {
+            acoproc_close_at(i, 1);
             found = 1;
         } else {
             i++;
@@ -1676,6 +1794,24 @@ static aval awk_getline_from_cmd(const char *cmd, aparse *ps) {
     sb_init(&line);
     int st = 0;
     int rr = awk_read_pipe_line(cmd, &line, &st);
+    if (rr == 1) getline_assign(var, (const char *const *)keys.items, keys.count, sb_cstr(&line));
+    else if (rr < 0) awk_set_errno_var();
+    sb_free(&line);
+    xfree(var);
+    sv_free(&keys);
+    return aval_num(rr < 0 ? -1 : rr);
+}
+
+/* cmd |& getline [var]，ps 指向 getline 关键字之后。 */
+static aval awk_getline_from_coproc(const char *cmd, aparse *ps) {
+    char *var = NULL;
+    strvec keys;
+    sv_init(&keys);
+    getline_parse_target(ps, &var, &keys);
+    strbuf line;
+    sb_init(&line);
+    int st = 0;
+    int rr = awk_read_coproc_line(cmd, &line, &st);
     if (rr == 1) getline_assign(var, (const char *const *)keys.items, keys.count, sb_cstr(&line));
     else if (rr < 0) awk_set_errno_var();
     sb_free(&line);
@@ -2294,6 +2430,23 @@ static aval aexpr(aparse *ps, int minprec) {
             continue;
         }
         const char *save = ps->p;
+        /* cmd |& getline [var]：与协进程双向读写，复用同一子进程。 */
+        if (*ps->p == '|' && ps->p[1] == '&') {
+            const char *bar = ps->p;
+            ps->p += 2;
+            askip(ps);
+            if (strncmp(ps->p, "getline", 7) == 0 &&
+                !is_ident_char((unsigned char)ps->p[7])) {
+                char *cmd = aval_to_str(&left);
+                aval_free(&left);
+                ps->p += 7;
+                left = awk_getline_from_coproc(cmd, ps);
+                xfree(cmd);
+                continue;
+            }
+            ps->p = bar;
+            break;
+        }
         /* cmd | getline [var]：管道把左侧表达式的字符串当命令执行。 */
         if (*ps->p == '|' && ps->p[1] != '|') {
             const char *bar = ps->p;
@@ -2788,10 +2941,10 @@ static double awk_rand_next(void) {
     return (double)bits / 2147483648.0;
 }
 
-/* print/printf 的重定向解析：在顶层找 >、>> 或单个 |（括号内与字符串里的不算）。
+/* print/printf 的重定向解析：在顶层找 >、>>、单个 | 或协进程 |&（括号内与字符串里的不算）。
    `>`/`<` 在 print 参数顶层就是重定向；要打印比较结果必须写 print (a > b)。 */
 typedef struct {
-    int kind; /* 0 无, 1 >, 2 >>, 3 | */
+    int kind; /* 0 无, 1 >, 2 >>, 3 |, 4 |& */
     char *args;
     char *target;
 } aredir;
@@ -2813,7 +2966,7 @@ static void parse_print_redir(const char *s, aredir *r) {
         if (depth) continue;
         if (*p == '|' && p[1] != '|') {
             cut = p;
-            kind = 3;
+            kind = p[1] == '&' ? 4 : 3;
             break;
         }
         if (*p == '>') {
@@ -2827,7 +2980,7 @@ static void parse_print_redir(const char *s, aredir *r) {
         r->args = xstrdup(s);
     } else {
         r->args = trim_dup(s, (size_t)(cut - s));
-        const char *t = cut + (kind == 2 ? 2 : 1);
+        const char *t = cut + ((kind == 2 || kind == 4) ? 2 : 1);
         r->target = trim_dup(t, strlen(t));
     }
     r->kind = kind;
@@ -2850,6 +3003,14 @@ static void awk_do_print(const char *rest, int newline) {
     if (!g_syntax_error && !g_fatal) {
         if (r.kind == 0) {
             if (b.len) awk_flush_output(b.data, b.len);
+        } else if (r.kind == 4) {
+            int st = 0;
+            if (acoproc_write(target ? target : "", b.data, b.len, &st) < 0) {
+                errf("awk: fatal: cannot redirect to `%s': %s\n", target ? target : "",
+                     awk_errno_text());
+                g_fatal = 1;
+                g_exit_code = 2;
+            }
         } else {
             int st = 0;
             aout *o = aout_get(target ? target : "", r.kind == 3, r.kind == 2, &st);
@@ -4271,6 +4432,7 @@ int applet_awk(int argc, char **argv) {
     /* 先关所有流（结束管道子进程、刷新文件句柄），再释放解释器状态。 */
     awk_close_all_outputs();
     awk_close_all_inputs();
+    awk_close_all_coprocs();
     for (size_t i = 0; i < g_nfuncs; i++) {
         xfree(g_funcs[i].name);
         for (size_t k = 0; k < g_funcs[i].nparams; k++) xfree(g_funcs[i].params[k]);
