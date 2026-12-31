@@ -1237,11 +1237,16 @@ int applet_timeout(int argc, char **argv) {
     int kill_after = 0;
     int sig = 15, preserve_status = 0;
     for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
         if (strcmp(argv[i], "--preserve-status") == 0) {
             preserve_status = 1;
             continue;
         }
-        if (strcmp(argv[i], "--signal") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--signal") == 0) {
+            if (i + 1 >= argc) {
+                errf("timeout: option '--signal' requires an argument\n");
+                return 125;
+            }
             const char *v = argv[++i];
             sig = isdigit((unsigned char)v[0]) ? atoi(v)
                   : (strncmp(v, "SIG", 3) == 0 ? timeout_signal_number(v + 3) : timeout_signal_number(v));
@@ -1261,7 +1266,11 @@ int applet_timeout(int argc, char **argv) {
             }
             continue;
         }
-        if (strcmp(argv[i], "--kill-after") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--kill-after") == 0) {
+            if (i + 1 >= argc) {
+                errf("timeout: option '--kill-after' requires an argument\n");
+                return 125;
+            }
             kill_after = atoi(argv[++i]);
             continue;
         }
@@ -1269,7 +1278,11 @@ int applet_timeout(int argc, char **argv) {
             kill_after = atoi(argv[i] + 13);
             continue;
         }
-        if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "-s") == 0) {
+            if (i + 1 >= argc) {
+                errf("timeout: option requires an argument -- 's'\n");
+                return 125;
+            }
             const char *v = argv[++i];
             if (isdigit((unsigned char)v[0])) sig = atoi(v);
             else if (strncmp(v, "SIG", 3) == 0) sig = timeout_signal_number(v + 3);
@@ -1280,12 +1293,36 @@ int applet_timeout(int argc, char **argv) {
             }
             continue;
         }
-        if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
+        if (strncmp(argv[i], "-s", 2) == 0 && argv[i][2]) {
+            const char *v = argv[i] + 2;
+            sig = isdigit((unsigned char)v[0]) ? atoi(v)
+                  : (strncmp(v, "SIG", 3) == 0 ? timeout_signal_number(v + 3) : timeout_signal_number(v));
+            if (sig <= 0) {
+                errf("timeout: invalid signal '%s'\n", v);
+                return 125;
+            }
+            continue;
+        }
+        if (strcmp(argv[i], "-k") == 0) {
+            if (i + 1 >= argc) {
+                errf("timeout: option requires an argument -- 'k'\n");
+                return 125;
+            }
             kill_after = atoi(argv[++i]);
             continue;
         }
+        if (strncmp(argv[i], "-k", 2) == 0 && argv[i][2]) {
+            kill_after = atoi(argv[i] + 2);
+            continue;
+        }
         if (strcmp(argv[i], "--foreground") == 0 || strcmp(argv[i], "-v") == 0) continue;
-        if (argv[i][0] == '-' && argv[i][1] && !isdigit((unsigned char)argv[i][1])) continue;
+        if (argv[i][0] == '-' && argv[i][1]) {
+            /* 负数时长（如 -0.5）是操作数，不是选项 */
+            if (isdigit((unsigned char)argv[i][1]) || argv[i][1] == '.') break;
+            if (argv[i][1] == '-') errf("timeout: unrecognized option '%s'\n", argv[i]);
+            else errf("timeout: invalid option -- '%c'\n", argv[i][1]);
+            return 125;
+        }
         break;
     }
     if (i >= argc) {
@@ -1386,15 +1423,24 @@ int applet_shuf(int argc, char **argv) {
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
+        if (strcmp(a, "--") == 0) { i++; break; }
         if (strncmp(a, "--random-source=", 16) == 0) {
             random_source = a + 16;
             continue;
         }
-        if (strcmp(a, "--random-source") == 0 && i + 1 < argc) {
+        if (strcmp(a, "--random-source") == 0) {
+            if (i + 1 >= argc) {
+                errf("shuf: option '--random-source' requires an argument\n");
+                return 1;
+            }
             random_source = argv[++i];
             continue;
         }
-        if (strcmp(a, "-n") == 0 && i + 1 < argc) {
+        if (strcmp(a, "-n") == 0) {
+            if (i + 1 >= argc) {
+                errf("shuf: option requires an argument -- 'n'\n");
+                return 1;
+            }
             count = atoll(argv[++i]);
             continue;
         }
@@ -1407,7 +1453,11 @@ int applet_shuf(int argc, char **argv) {
             i++;
             break;
         }
-        if (strcmp(a, "-i") == 0 && i + 1 < argc) {
+        if (strcmp(a, "-i") == 0) {
+            if (i + 1 >= argc) {
+                errf("shuf: option requires an argument -- 'i'\n");
+                return 1;
+            }
             const char *v = argv[++i];
             const char *dash = strchr(v, '-');
             if (!dash) {
@@ -1431,7 +1481,11 @@ int applet_shuf(int argc, char **argv) {
             use_range = 1;
             continue;
         }
-        if (a[0] == '-' && a[1]) continue;
+        if (a[0] == '-' && a[1]) {
+            if (a[1] == '-') errf("shuf: unrecognized option '%s'\n", a);
+            else errf("shuf: invalid option -- '%c'\n", a[1]);
+            return 1;
+        }
         break;
     }
     unsigned long long seed_extra = 0;
@@ -1518,15 +1572,29 @@ int applet_env(int argc, char **argv) {
     strvec unset_names;
     sv_init(&unset_names);
     for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
         if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--ignore-environment") == 0) {
             ignore = 1;
             continue;
         }
-        if (strcmp(argv[i], "-u") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "-u") == 0) {
+            if (i + 1 >= argc) {
+                errf("env: option requires an argument -- 'u'\n");
+                return 125;
+            }
             sv_push(&unset_names, argv[++i]);
             continue;
         }
-        if (argv[i][0] == '-' && argv[i][1]) continue;
+        if (strncmp(argv[i], "-u", 2) == 0 && argv[i][2]) {
+            sv_push(&unset_names, argv[i] + 2);
+            continue;
+        }
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (argv[i][1] == '-') errf("env: unrecognized option '%s'\n", argv[i]);
+            else errf("env: invalid option -- '%c'\n", argv[i][1]);
+            sv_free(&unset_names);
+            return 125;
+        }
         break;
     }
     strvec assigns;
@@ -1541,6 +1609,8 @@ int applet_env(int argc, char **argv) {
     }
     if (i >= argc) {
         /* print the environment */
+        /* 打印最终环境：-i 时只保留显式赋值；普通模式下列出导出变量/函数，
+           并用同名赋值覆盖原变量，避免同一个名字重复输出。 */
         if (g_shell && !ignore) {
             for (size_t k = 0; k < g_shell->vars.count; k++) {
                 var *v = g_shell->vars.items[k];
@@ -1548,6 +1618,14 @@ int applet_env(int argc, char **argv) {
                 int skip = 0;
                 for (size_t u = 0; u < unset_names.count; u++)
                     if (strcmp(unset_names.items[u], astr_cstr(v->name)) == 0) skip = 1;
+                for (size_t a = 0; a < assigns.count && !skip; a++) {
+                    const char *item = assigns.items[a];
+                    const char *eq = strchr(item, '=');
+                    size_t nlen = (size_t)(eq - item);
+                    if (strlen(astr_cstr(v->name)) == nlen &&
+                        strncmp(astr_cstr(v->name), item, nlen) == 0)
+                        skip = 1;
+                }
                 if (skip) continue;
                 outf("%s=%s\n", astr_cstr(v->name), astr_cstr(v->value));
             }
@@ -1558,6 +1636,19 @@ int applet_env(int argc, char **argv) {
                 outf("BASH_FUNC_%s%%%%=%s\n", astr_cstr(f->name), body);
                 xfree(body);
             }
+        }
+        for (size_t a = 0; a < assigns.count; a++) {
+            const char *item = assigns.items[a];
+            const char *eq = strchr(item, '=');
+            size_t nlen = (size_t)(eq - item);
+            int overridden = 0;
+            for (size_t b = a + 1; b < assigns.count && !overridden; b++) {
+                const char *later = assigns.items[b];
+                const char *leq = strchr(later, '=');
+                if ((size_t)(leq - later) == nlen && strncmp(later, item, nlen) == 0)
+                    overridden = 1;
+            }
+            if (!overridden) outf("%s\n", item);
         }
         sv_free(&assigns);
         sv_free(&unset_names);
@@ -1876,11 +1967,16 @@ int applet_which(int argc, char **argv) {
     int all = 0;
     int i = 1;
     for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
         if (strcmp(argv[i], "-a") == 0) {
             all = 1;
             continue;
         }
-        if (argv[i][0] == '-' && argv[i][1]) continue;
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (argv[i][1] == '-') errf("which: unrecognized option '%s'\n", argv[i]);
+            else errf("which: invalid option -- '%c'\n", argv[i][1]);
+            return 1;
+        }
         break;
     }
     int status = 0;
@@ -1933,8 +2029,15 @@ int applet_which(int argc, char **argv) {
  */
 int applet_whereis(int argc, char **argv) {
     int i = 1;
-    for (; i < argc; i++)
-        if (argv[i][0] != '-') break;
+    for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (argv[i][1] == '-') errf("whereis: unrecognized option '%s'\n", argv[i]);
+            else errf("whereis: invalid option -- '%c'\n", argv[i][1]);
+            return 1;
+        }
+        break;
+    }
     int status = 0;
     wchar_t self[MAX_PATH * 2];
     DWORD sn = GetModuleFileNameW(NULL, self, MAX_PATH * 2);

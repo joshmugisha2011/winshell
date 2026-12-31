@@ -1090,8 +1090,15 @@ int applet_tac(int argc, char **argv) {
  */
 int applet_rev(int argc, char **argv) {
     int i = 1;
-    for (; i < argc; i++)
-        if (argv[i][0] != '-') break;
+    for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (argv[i][1] == '-') errf("rev: unrecognized option '%s'\n", argv[i]);
+            else errf("rev: invalid option -- '%c'\n", argv[i][1]);
+            return 1;
+        }
+        break;
+    }
     const char *path = (i < argc) ? argv[i] : "-";
     HANDLE h;
     if (fs_open_read(path, &h) < 0) {
@@ -1438,7 +1445,12 @@ int applet_strings(int argc, char **argv) {
     int minlen = 4;
     int i = 1;
     for (; i < argc; i++) {
-        if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (strcmp(argv[i], "-n") == 0) {
+            if (i + 1 >= argc) {
+                errf("strings: option requires an argument -- 'n'\n");
+                return 1;
+            }
             minlen = atoi(argv[++i]);
             continue;
         }
@@ -1446,9 +1458,15 @@ int applet_strings(int argc, char **argv) {
             minlen = atoi(argv[i] + 2);
             continue;
         }
-        if (argv[i][0] == '-' && argv[i][1]) continue;
+        if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--all") == 0) continue;
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (argv[i][1] == '-') errf("strings: unrecognized option '%s'\n", argv[i]);
+            else errf("strings: invalid option -- '%c'\n", argv[i][1]);
+            return 1;
+        }
         break;
     }
+    if (minlen < 1) minlen = 1;
     const char *path = (i < argc) ? argv[i] : "-";
     HANDLE h;
     if (fs_open_read(path, &h) < 0) {
@@ -1809,8 +1827,15 @@ static int convert_line_endings(const char *path_in, int to_unix) {
  */
 int applet_dos2unix(int argc, char **argv) {
     int i = 1;
-    for (; i < argc; i++)
-        if (argv[i][0] != '-') break;
+    for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (argv[i][1] == '-') errf("dos2unix: unrecognized option '%s'\n", argv[i]);
+            else errf("dos2unix: invalid option -- '%c'\n", argv[i][1]);
+            return 1;
+        }
+        break;
+    }
     if (i >= argc) {
         strbuf sb;
         sb_init(&sb);
@@ -1835,8 +1860,15 @@ int applet_dos2unix(int argc, char **argv) {
  */
 int applet_unix2dos(int argc, char **argv) {
     int i = 1;
-    for (; i < argc; i++)
-        if (argv[i][0] != '-') break;
+    for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (argv[i][1] == '-') errf("unix2dos: unrecognized option '%s'\n", argv[i]);
+            else errf("unix2dos: invalid option -- '%c'\n", argv[i][1]);
+            return 1;
+        }
+        break;
+    }
     if (i >= argc) {
         strbuf sb;
         sb_init(&sb);

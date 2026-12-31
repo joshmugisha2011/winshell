@@ -148,12 +148,17 @@ static int parse_u64(const char *s, unsigned long long *v) {
 int applet_factor(int argc, char **argv) {
     int i = 1;
     for (; i < argc; i++) {
-        if (argv[i][0] != '-' || !argv[i][1]) break;
         if (strcmp(argv[i], "--") == 0) {
             i++;
             break;
         }
         if (strcmp(argv[i], "-h") == 0) return 0;
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (argv[i][1] == '-') errf("factor: unrecognized option '%s'\n", argv[i]);
+            else errf("factor: invalid option -- '%c'\n", argv[i][1]);
+            return 1;
+        }
+        break;
     }
     int status = 0;
     if (i < argc) {

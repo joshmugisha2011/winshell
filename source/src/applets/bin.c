@@ -544,11 +544,16 @@ int applet_base64(int argc, char **argv) {
     int decode = 0, wrap = 76, ignore_garbage = 0;
     int i = 1;
     for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
         if (strcmp(argv[i], "--decode") == 0) {
             decode = 1;
             continue;
         }
-        if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "-w") == 0) {
+            if (i + 1 >= argc) {
+                errf("base64: option requires an argument -- 'w'\n");
+                return 1;
+            }
             wrap = atoi(argv[++i]);
             continue;
         }
@@ -557,13 +562,18 @@ int applet_base64(int argc, char **argv) {
                 wrap = atoi(argv[i] + 2);
                 continue;
             }
-            int okopt = 1;
+            if (argv[i][1] == '-') {
+                errf("base64: unrecognized option '%s'\n", argv[i]);
+                return 1;
+            }
             for (const char *p = argv[i] + 1; *p; p++) {
                 if (*p == 'd') decode = 1;
                 else if (*p == 'i') ignore_garbage = 1;
-                else okopt = 0;
+                else {
+                    errf("base64: invalid option -- '%c'\n", *p);
+                    return 1;
+                }
             }
-            if (!okopt) continue;
             continue;
         }
         break;
@@ -694,8 +704,15 @@ static void crc_init(void) {
  */
 int applet_cksum(int argc, char **argv) {
     int i = 1;
-    for (; i < argc; i++)
-        if (argv[i][0] != '-' || !argv[i][1]) break;
+    for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (argv[i][1] == '-') errf("cksum: unrecognized option '%s'\n", argv[i]);
+            else errf("cksum: invalid option -- '%c'\n", argv[i][1]);
+            return 1;
+        }
+        break;
+    }
     if (!crc_ready) crc_init();
     int status = 0;
     int any = 0;

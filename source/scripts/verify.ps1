@@ -236,6 +236,54 @@ if ($LASTEXITCODE -ne 0 -or $funcAttrOut -notmatch '(?s)declare -fx g\s+g\s+decl
     throw "declare +fx / -f +x / -F formatting mismatch: $funcAttrOut"
 }
 
+Write-Host '[verify] applet invalid option strictness (1.3.10)' -ForegroundColor Cyan
+$invalidOptCases = @(
+    @('date -Z', 'date', 1), @('timeout -Z', 'timeout', 125), @('shuf -Z', 'shuf', 1),
+    @('env -Z', 'env', 125), @('which -Z', 'which', 1), @('whereis -Z', 'whereis', 1),
+    @('strings -Z', 'strings', 1), @('rev -Z', 'rev', 1), @('dos2unix -Z', 'dos2unix', 1),
+    @('unix2dos -Z', 'unix2dos', 1), @('cksum -Z', 'cksum', 1), @('uname -Z', 'uname', 1),
+    @('seq -Z', 'seq', 1), @('base64 -Z', 'base64', 1), @('factor -Z', 'factor', 1)
+)
+foreach ($oc in $invalidOptCases) {
+    $ocOut = (& $shell -c $oc[0] 2>&1 | Out-String)
+    $ocCode = $LASTEXITCODE
+    if ($ocCode -ne [int]$oc[2] -or $ocOut -notmatch ([regex]::Escape($oc[1]) + ': invalid option -- ''Z''')) {
+        throw "invalid option check failed for '$($oc[0])': exit=$ocCode output=$ocOut"
+    }
+}
+$missingOptCases = @(
+    @('date -d', 'date', 1), @('date -r', 'date', 1), @('timeout -s', 'timeout', 125),
+    @('timeout -k', 'timeout', 125), @('shuf -n', 'shuf', 1), @('shuf -i', 'shuf', 1),
+    @('env -u', 'env', 125), @('strings -n', 'strings', 1), @('seq -s', 'seq', 1),
+    @('seq -f', 'seq', 1), @('base64 -w', 'base64', 1)
+)
+foreach ($mc in $missingOptCases) {
+    $mcOut = (& $shell -c $mc[0] 2>&1 | Out-String)
+    $mcCode = $LASTEXITCODE
+    if ($mcCode -ne [int]$mc[2] -or $mcOut -notmatch ([regex]::Escape($mc[1]) + ': option .*requires an argument')) {
+        throw "missing option argument check failed for '$($mc[0])': exit=$mcCode output=$mcOut"
+    }
+}
+$envPrint = (& $shell -c 'env -i FOO=bar FOO=baz' 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 0 -or $envPrint -notmatch 'FOO=baz' -or $envPrint -match 'FOO=bar') {
+    throw "env -i assignment printing failed: $envPrint"
+}
+$validOptChecks = @(
+    @('date -d "2001-02-03" +%F', '2001-02-03'), @('seq -s, 1 3', '1,2,3'),
+    @('timeout 2 echo timeout-ok', 'timeout-ok'), @('printf abc | base64 -w 0', 'YWJj'),
+    @('printf hello1234 | strings -a -n 5', 'hello1234'), @('factor 12', '12: 2 2 3')
+)
+foreach ($vc in $validOptChecks) {
+    $vcOut = (& $shell -c $vc[0] 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $vcOut -ne $vc[1]) {
+        throw "valid option regression for '$($vc[0])': exit=$LASTEXITCODE output=$vcOut"
+    }
+}
+$envOverride = (& $shell -c 'FOO=old; export FOO; env FOO=new' 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 0 -or ([regex]::Matches($envOverride, '(?m)^FOO=')).Count -ne 1 -or $envOverride -notmatch 'FOO=new') {
+    throw "env assignment did not override exported variable once: $envOverride"
+}
+
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

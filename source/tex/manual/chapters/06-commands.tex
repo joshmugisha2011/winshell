@@ -375,4 +375,12 @@ nameref（\code{declare -n r=目标}）支持引用链最多 32 层、数组下�
 
 验证方面：新增 1.3.9 回归块，覆盖越界负下标赋值/读取/尾部默认值/\code{:=} 返回码与错误文本、\code{\$\{\#a[-N]\}} 非零退出、动态下标赋值、\code{declare +nt/+x} 缺失变量创建、nameref 目标创建、\code{export -n} 不创建变量、\code{+fx} 不改变函数导出与 \code{-F}/\code{-pF} 输出格式；12 组对 Git Bash 5.3.15 的差分用例退出码与语义一致（仅错误前缀为 \code{winshell:} 而非 bash 脚本路径）。\code{scripts/verify.ps1 -NoBuild} 全部通过（\code{man --verify} 160 条、\code{winshelld --selftest} 6/6）。版本统一升为 1.3.9 / 1.3.9.0，安装包与说明书重建并核对体积与摘要。
 
+\subsubsection{第三十八轮：历史 applet 未知选项与缺参严格化（1.3.10）}
+
+这一轮处理第 12 章如实列出的“历史 applet 仍静默忽略未知选项”问题。审计 \file{fs.c}、\file{text.c}、\file{text2.c}、\file{bin.c}、\file{extra.c}、\file{extra2.c}、\file{extra3.c}、\file{proc.c}、\file{proc2.c}、\file{hash.c} 的选项循环后，确认大部分命令已经报错，剩余静默点在 \code{date}、\code{timeout}、\code{shuf}、\code{env}、\code{which}、\code{whereis}、\code{strings}、\code{rev}、\code{dos2unix}、\code{unix2dos}、\code{cksum}、\code{uname}、\code{seq}、\code{base64}、\code{factor} 共 15 个 applet。它们现在对未知短选项统一报 \code{invalid option}、未知长选项报 \code{unrecognized option}，退出码与各自 GNU 对应命令的既有约定一致（\code{timeout}/\code{env} 为 125，其余为 1）；\code{--} 正常结束选项解析，单字 \code{-} 仍可作为标准输入操作数。
+
+缺少必需参数不再被静默忽略：\code{date} 的 \code{-d/--date} 与 \code{-r/--reference}、\code{timeout} 的 \code{-s/-k/--signal/--kill-after}、\code{shuf} 的 \code{-n/-i/--random-source}、\code{env} 的 \code{-u}、\code{strings} 的 \code{-n}、\code{seq} 的 \code{-s/-f}、\code{base64} 的 \code{-w} 在参数缺失时均报 \code{option requires an argument} 并返回错误；\code{strings -a/--all} 作为已扫描整个输入的合法空操作保留；\code{uname} 现在拒绝多余操作数；\code{timeout} 补上贴写形式的 \code{-s信号} 与 \code{-k时长}；\code{base64} 选项簇中任一未知字符立即报错。顺带修复 \code{env} 无命令打印环境时忽略显式赋值的问题：\code{env -i FOO=bar} 会打印 \code{FOO=bar}，普通模式下同名赋值覆盖导出变量且只输出一次，重复赋值取最后一个值。
+
+验证方面：新增 1.3.10 回归块，覆盖 15 个未知选项、11 个缺参数场景的退出码与错误文本、\code{env} 显式赋值打印/覆盖、\code{env -i} 仅保留赋值，以及 \code{date -d}、\code{seq -s/-w/-f}、\code{timeout}、\code{base64 -w}、\code{strings -a -n}、\code{factor} 等合法用法不回归；另与 Git Bash 提供的 GNU 工具逐项核对非法选项退出码（\code{timeout}/\code{env} 125，其余 1）并记录文字风格差异。\code{scripts/verify.ps1 -NoBuild} 全部通过（\code{man --verify} 160 条、\code{winshelld --selftest} 6/6）。版本统一升为 1.3.10 / 1.3.10.0，安装包与说明书重建并核对体积与摘要。
+
 % ================================================================ 第 7 章

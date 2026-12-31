@@ -480,7 +480,12 @@ int applet_seq(int argc, char **argv) {
             equal_width = 1;
             continue;
         }
-        if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (strcmp(argv[i], "-s") == 0) {
+            if (i + 1 >= argc) {
+                errf("seq: option requires an argument -- 's'\n");
+                return 1;
+            }
             sep = argv[++i];
             continue;
         }
@@ -488,7 +493,11 @@ int applet_seq(int argc, char **argv) {
             sep = argv[i] + 2;
             continue;
         }
-        if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "-f") == 0) {
+            if (i + 1 >= argc) {
+                errf("seq: option requires an argument -- 'f'\n");
+                return 1;
+            }
             fmt = argv[++i];
             continue;
         }
@@ -497,8 +506,11 @@ int applet_seq(int argc, char **argv) {
             continue;
         }
         if (argv[i][0] == '-' && argv[i][1] && !isdigit((unsigned char)argv[i][1]) &&
-            argv[i][1] != '.')
-            continue;
+            argv[i][1] != '.') {
+            if (argv[i][1] == '-') errf("seq: unrecognized option '%s'\n", argv[i]);
+            else errf("seq: invalid option -- '%c'\n", argv[i][1]);
+            return 1;
+        }
         break;
     }
     if (fmt && !seq_fmt_ok(fmt)) {
@@ -891,6 +903,11 @@ int applet_date(int argc, char **argv) {
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
+        if (strcmp(a, "--") == 0) {
+            i++;
+            if (i < argc && !dstr) dstr = argv[i];
+            break;
+        }
         if (strcmp(a, "-u") == 0 || strcmp(a, "--utc") == 0) {
             utc = 1;
             continue;
@@ -913,11 +930,21 @@ int applet_date(int argc, char **argv) {
             fmt = "%Y-%m-%d";
             continue;
         }
-        if ((strcmp(a, "-d") == 0 || strcmp(a, "--date") == 0) && i + 1 < argc) {
+        if (strcmp(a, "-d") == 0 || strcmp(a, "--date") == 0) {
+            if (i + 1 >= argc) {
+                if (a[1] == '-') errf("date: option '--date' requires an argument\n");
+                else errf("date: option requires an argument -- 'd'\n");
+                return 1;
+            }
             dstr = argv[++i];
             continue;
         }
-        if ((strcmp(a, "-r") == 0 || strcmp(a, "--reference") == 0) && i + 1 < argc) {
+        if (strcmp(a, "-r") == 0 || strcmp(a, "--reference") == 0) {
+            if (i + 1 >= argc) {
+                if (a[1] == '-') errf("date: option '--reference' requires an argument\n");
+                else errf("date: option requires an argument -- 'r'\n");
+                return 1;
+            }
             ref = argv[++i];
             continue;
         }
@@ -929,7 +956,11 @@ int applet_date(int argc, char **argv) {
             fmt = a + 1;
             continue;
         }
-        if (a[0] == '-' && a[1]) continue;
+        if (a[0] == '-' && a[1]) {
+            if (a[1] == '-') errf("date: unrecognized option '%s'\n", a);
+            else errf("date: invalid option -- '%c'\n", a[1]);
+            return 1;
+        }
         dstr = a; /* `date '2001-02-03'` 的 GNU 写法 */
     }
     char *tz = utc ? NULL : tz_take();
@@ -1276,7 +1307,17 @@ int applet_uname(int argc, char **argv) {
     int s = 0, n = 0, r = 0, v = 0, m = 0, o = 0, a = 0;
     if (argc == 1) s = 1;
     for (int i = 1; i < argc; i++) {
-        if (argv[i][0] != '-') continue;
+        if (strcmp(argv[i], "--") == 0) {
+            if (i + 1 < argc) {
+                errf("uname: extra operand '%s'\n", argv[i + 1]);
+                return 1;
+            }
+            break;
+        }
+        if (argv[i][0] != '-') {
+            errf("uname: extra operand '%s'\n", argv[i]);
+            return 1;
+        }
         for (const char *p = argv[i] + 1; *p; p++) {
             switch (*p) {
             case 's': s = 1; break;
@@ -1288,7 +1329,9 @@ int applet_uname(int argc, char **argv) {
             case 'a': a = 1; break;
             case 'p': m = 1; break;
             case 'i': m = 1; break;
-            default: break;
+            default:
+                errf("uname: invalid option -- '%c'\n", *p);
+                return 1;
             }
         }
     }

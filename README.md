@@ -32,7 +32,7 @@ WinShell 走第三条路：**原生 Win32 进程，自己实现 shell 的解析�
 
 ## 30 秒上手
 
-1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.9-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
+1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.10-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
 2. 打开一个新终端，输入 `winshell`；也可以在 `Win+R` 里输入 `WinShell`，或在 Windows Terminal 的配置文件列表里选择 WinShell；
 3. 试试这些：
 
@@ -78,6 +78,8 @@ minesweeper -r 6 -c 6 -m 5
 | **中文手册** | `man <命令>` 每条都有用法、说明、选项、与 Linux 的差异 |
 
 > 每个命令支持的是“常用选项”，不是 GNU coreutils 的全部开关；具体以 `man` 页的“与 Linux 的差异”一节为准。这个项目不假装自己是完整替代品。
+>
+> 1.3.10 起，历史 applet 中静默忽略未知短选项或缺失选项参数的行为已收紧：`date`、`timeout`、`shuf`、`env`、`which`、`whereis`、`strings`、`rev`、`dos2unix`、`unix2dos`、`cksum`、`uname`、`seq`、`base64`、`factor` 遇到未知选项会报 `invalid option`/`unrecognized option` 并返回对应退出码，缺少必需参数同样报错；合法选项与常用用法保持不变。
 
 ## 和别的方案比
 
@@ -154,7 +156,7 @@ cd source
 # 主程序与守护进程 -> build\winshell.exe, build\winshelld.exe
 pwsh -NoProfile -File .\build.ps1
 
-# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.9-setup.exe
+# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.10-setup.exe
 pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 
 # 或直接调 cargo（源码路径须为纯 ASCII；中文路径下请用上面的 build-menu.ps1，
@@ -162,7 +164,7 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 cd installer
 cargo build --release --locked
 
-# 说明书 -> build\winshell-manual-1.3.9.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
+# 说明书 -> build\winshell-manual-1.3.10.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
 # 手动编译时至少要跑两遍；若日志仍提示 Rerun，再补一遍
 cd ..\tex\manual
 xelatex -interaction=nonstopmode winshell-manual.tex
