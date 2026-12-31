@@ -1551,6 +1551,13 @@ int applet_env(int argc, char **argv) {
                 if (skip) continue;
                 outf("%s=%s\n", astr_cstr(v->name), astr_cstr(v->value));
             }
+            for (size_t k = 0; k < g_shell->funcs.count; k++) {
+                shell_func *f = g_shell->funcs.items[k];
+                if (!f || !f->exported || !f->name) continue;
+                char *body = func_body_source(f);
+                outf("BASH_FUNC_%s%%%%=%s\n", astr_cstr(f->name), body);
+                xfree(body);
+            }
         }
         sv_free(&assigns);
         sv_free(&unset_names);
@@ -1574,6 +1581,13 @@ int applet_env(int argc, char **argv) {
             if (!v->exported) continue;
             sb_adds(&cmd, "unset ");
             find_quote(&cmd, astr_cstr(v->name));
+            sb_adds(&cmd, "; ");
+        }
+        for (size_t k = 0; k < g_shell->funcs.count; k++) {
+            shell_func *f = g_shell->funcs.items[k];
+            if (!f || !f->exported || !f->name) continue;
+            sb_adds(&cmd, "unset -f ");
+            find_quote(&cmd, astr_cstr(f->name));
             sb_adds(&cmd, "; ");
         }
     }
@@ -1811,11 +1825,38 @@ int applet_printenv(int argc, char **argv) {
             if (!v->exported || !v->value) continue;
             outf("%s=%s\n", astr_cstr(v->name), astr_cstr(v->value));
         }
+        for (size_t k = 0; k < g_shell->funcs.count; k++) {
+            shell_func *f = g_shell->funcs.items[k];
+            if (!f || !f->exported || !f->name) continue;
+            char *body = func_body_source(f);
+            outf("BASH_FUNC_%s%%%%=%s\n", astr_cstr(f->name), body);
+            xfree(body);
+        }
         return 0;
     }
     int status = 0;
     for (int i = 1; i < argc; i++) {
-        const char *v = var_get(&g_shell->vars, argv[i]);
+        const char *name = argv[i];
+        size_t nl = strlen(name);
+        if (nl > 12 && strncmp(name, "BASH_FUNC_", 10) == 0 &&
+            strcmp(name + nl - 2, "%%") == 0) {
+            size_t fl = nl - 12;
+            char *fn = (char *)xmalloc(fl + 1);
+            memcpy(fn, name + 10, fl);
+            fn[fl] = 0;
+            shell_func *f = func_find(&g_shell->funcs, fn);
+            xfree(fn);
+            if (f) {
+                char *body = func_body_source(f);
+                out(body);
+                out("\n");
+                xfree(body);
+                continue;
+            }
+            status = 1;
+            continue;
+        }
+        const char *v = var_get(&g_shell->vars, name);
         if (!v) {
             status = 1;
             continue;

@@ -771,9 +771,18 @@ static int print_all_decls(shell *sh, int readonly_only, const char *cmd) {
     return 0;
 }
 
+static void print_func_exported_entry(const shell_func *f) {
+    if (!f || !f->name) return;
+    char *src = func_source(f);
+    outf("%s\n", src);
+    xfree(src);
+    outf("declare -fx %s\n", astr_cstr(f->name));
+}
+
 BI(bi_export) {
     int argi = 1;
     int unexport = 0;
+    int func_mode = 0;
     for (; argi < argc; argi++) {
         const char *a = argv[argi];
         if (strcmp(a, "--") == 0) {
@@ -787,11 +796,23 @@ BI(bi_export) {
                 unexport = 1;
                 continue;
             }
+            if (*p == 'f') {
+                func_mode = 1;
+                continue;
+            }
             errf("export: -%c: invalid option\n", *p);
             return 2;
         }
     }
     if (argi >= argc) {
+        if (func_mode) {
+            /* `export -f` 列出所有导出函数：先给出可重放源码，再给属性行。 */
+            for (size_t i = 0; i < sh->funcs.count; i++) {
+                shell_func *f = sh->funcs.items[i];
+                if (f && f->exported) print_func_exported_entry(f);
+            }
+            return 0;
+        }
         /* `export`、`export -p`、`export -n` 无操作数时都列出已导出变量。 */
         for (size_t i = 0; i < sh->vars.count; i++) {
             var *v = sh->vars.items[i];
@@ -799,6 +820,19 @@ BI(bi_export) {
             print_decl_entry(v);
         }
         return 0;
+    }
+    if (func_mode) {
+        int status = 0;
+        for (; argi < argc; argi++) {
+            shell_func *f = func_find(&sh->funcs, argv[argi]);
+            if (!f) {
+                errf("export: %s: not a function\n", argv[argi]);
+                status = 1;
+                continue;
+            }
+            f->exported = unexport ? 0 : 1;
+        }
+        return status;
     }
     int status = 0;
     for (; argi < argc; argi++) {
@@ -1149,18 +1183,20 @@ static int print_frame_locals(shell *sh, const char *cmd) {
 }
 
 static int declare_functions(shell *sh, int argc, char **argv, int argi,
-                             int names_only, const char *cmd) {
+                             int names_only, int p_mode, const char *cmd) {
     int status = 0;
     if (argi >= argc) {
         for (size_t i = 0; i < sh->funcs.count; i++) {
             shell_func *f = sh->funcs.items[i];
+            if (!f) continue;
             const char *nm = astr_cstr(f->name);
             if (names_only) {
-                outf("declare -f %s\n", nm);
+                outf("declare -%s %s\n", f->exported ? "fx" : "f", nm);
             } else {
                 char *src = func_source(f);
                 outf("%s\n", src);
                 xfree(src);
+                if (p_mode && f->exported) outf("declare -fx %s\n", nm);
             }
         }
         return 0;
@@ -1173,11 +1209,12 @@ static int declare_functions(shell *sh, int argc, char **argv, int argi,
             continue;
         }
         if (names_only) {
-            outf("%s\n", argv[argi]);
+            outf("declare -%s %s\n", f->exported ? "fx" : "f", argv[argi]);
         } else {
             char *src = func_source(f);
             outf("%s\n", src);
             xfree(src);
+            if (p_mode && f->exported) outf("declare -fx %s\n", argv[argi]);
         }
     }
     return status;
@@ -1268,11 +1305,50 @@ static int declare_common(shell *sh, int argc, char **argv, int mode, const char
     }
 
     if (func_mode) {
-        if (attrs || clear_attrs || global_opt || p_mode) {
+        if (attrs & ~VAR_F_EXPORTED) {
             errf("%s: invalid option combination\n", cmd);
             return 2;
         }
-        return declare_functions(sh, argc, argv, argi, func_mode == 2, cmd);
+        if (clear_attrs & ~VAR_F_EXPORTED) {
+            errf("%s: invalid option combination\n", cmd);
+            return 2;
+        }
+        if (global_opt) {
+            errf("%s: invalid option combination\n", cmd);
+            return 2;
+        }
+        if (func_mode == 2) {
+            if (attrs || clear_attrs) {
+                errf("%s: invalid option combination\n", cmd);
+                return 2;
+            }
+            return declare_functions(sh, argc, argv, argi, 1, 0, cmd);
+        }
+        /* `declare -fx` / `declare -x -f` 设置导出属性；`declare +x -f` 清除。 */
+        if (attrs & VAR_F_EXPORTED || clear_attrs & VAR_F_EXPORTED) {
+            int mark = (attrs & VAR_F_EXPORTED) ? 1 : 0;
+            if (argi >= argc) {
+                if (mark) {
+                    for (size_t i = 0; i < sh->funcs.count; i++) {
+                        shell_func *f = sh->funcs.items[i];
+                        if (f && f->exported) print_func_exported_entry(f);
+                    }
+                }
+                return 0;
+            }
+            int status = 0;
+            for (; argi < argc; argi++) {
+                shell_func *f = func_find(&sh->funcs, argv[argi]);
+                if (!f) {
+                    errf("%s: %s: not found\n", cmd, argv[argi]);
+                    status = 1;
+                    continue;
+                }
+                f->exported = mark;
+            }
+            return status;
+        }
+        return declare_functions(sh, argc, argv, argi, 0, p_mode, cmd);
     }
 
     if (p_mode) {

@@ -289,6 +289,7 @@ typedef struct shell_func {
     arc_hdr h;
     arc_str *name;
     cmdlist *body; /* strong handle, released by the func's scan hook */
+    int exported;  /* export -f / declare -fx: serialized as BASH_FUNC_name%% */
 } shell_func;
 
 typedef struct {
@@ -503,6 +504,13 @@ shell_func *func_find(functab *ft, const char *name);
 void func_set(functab *ft, const char *name, cmdlist *body); /* takes ownership */
 char *func_source(const shell_func *f); /* caller frees; bash-style `name () { ... }` */
 void func_unset(functab *ft, const char *name);
+/* 函数导出属性：export -f/-nf 与 declare -fx/+x；找不到函数返回 -1。 */
+int func_set_exported(functab *ft, const char *name, int exported);
+char *func_body_source(const shell_func *f); /* `() { ... }` 形式的参数体 */
+/* 生成 BASH_FUNC_name%%=() { ... } 环境条目；返回以 NULL 结尾的数组。 */
+char **funcs_build_env(functab *ft, size_t *count);
+/* 从父进程环境导入 bash 风格的导出函数；成功时定义并标记 exported=1。 */
+int func_import_env(functab *ft, const char *name, const char *body);
 int shell_call_function(shell *sh, shell_func *fn, int argc, char **argv,
                         HANDLE in, HANDLE outh, HANDLE errh);
 void frame_push(shell *sh);

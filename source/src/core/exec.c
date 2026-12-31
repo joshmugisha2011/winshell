@@ -409,16 +409,24 @@ static void append_quoted(strbuf *b, const char *s) {
  * 返回的块由调用方释放；不修改当前进程的环境。
  */
 static wchar_t *build_env_block(shell *sh) {
-    size_t count = 0;
-    char **env = vars_build_env(&sh->vars, &count);
+    size_t vcount = 0, fcount = 0;
+    char **env = vars_build_env(&sh->vars, &vcount);
+    char **fenv = funcs_build_env(&sh->funcs, &fcount);
+    size_t count = vcount + fcount;
     size_t total = 2;
     wchar_t **wide = (wchar_t **)xcalloc(count ? count : 1, sizeof(wchar_t *));
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < vcount; i++) {
         wide[i] = u8_to_w(env[i]);
         total += wcslen(wide[i]) + 1;
         xfree(env[i]);
     }
     if (env) xfree(env);
+    for (size_t i = 0; i < fcount; i++) {
+        wide[vcount + i] = u8_to_w(fenv[i]);
+        total += wcslen(wide[vcount + i]) + 1;
+        xfree(fenv[i]);
+    }
+    if (fenv) xfree(fenv);
     /* total counts every "name=value\0"; the environment block additionally
        needs one final NUL, so allocate total + 1 wchar_t (the old code wrote
        block[total], one element past the allocation). */
@@ -2067,6 +2075,8 @@ shell *shell_clone(shell *src) {
     for (size_t i = 0; i < src->funcs.count; i++) {
         shell_func *f = src->funcs.items[i];
         func_set(&sh->funcs, astr_cstr(f->name), (cmdlist *)arc_retain_as(cmdlist, f->body));
+        shell_func *nf = func_find(&sh->funcs, astr_cstr(f->name));
+        if (nf) nf->exported = f->exported;
     }
     for (size_t i = 0; i < astrvec_count(src->args); i++)
         astrvec_push(sh->args, astrvec_get(src->args, i));

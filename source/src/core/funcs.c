@@ -51,7 +51,15 @@ void func_set(functab *ft, const char *name, cmdlist *body) {
     arc_hooks((hnd)f, NULL, func_scan);
     f->name = astr_new(name);
     f->body = body;
+    f->exported = 0;
     ft->items[ft->count++] = f;
+}
+
+int func_set_exported(functab *ft, const char *name, int exported) {
+    shell_func *f = func_find(ft, name);
+    if (!f) return -1;
+    f->exported = exported ? 1 : 0;
+    return 0;
 }
 
 void func_unset(functab *ft, const char *name) {
@@ -529,4 +537,71 @@ char *func_source(const shell_func *f) {
     if (f && f->body) fs_list(&b, f->body, 4);
     sb_adds(&b, "}");
     return sb_steal(&b);
+}
+
+char *func_body_source(const shell_func *f) {
+    strbuf b;
+    sb_init(&b);
+    sb_adds(&b, "() {\n");
+    if (f && f->body) fs_list(&b, f->body, 4);
+    sb_adds(&b, "}");
+    return sb_steal(&b);
+}
+
+char **funcs_build_env(functab *ft, size_t *count) {
+    char **env = (char **)xcalloc(ft->count + 1, sizeof(char *));
+    size_t n = 0;
+    for (size_t i = 0; i < ft->count; i++) {
+        shell_func *f = ft->items[i];
+        if (!f || !f->exported || !f->name || !f->body) continue;
+        const char *name = astr_cstr(f->name);
+        char *body = func_body_source(f);
+        size_t keylen = strlen("BASH_FUNC_") + strlen(name) + 2;
+        size_t len = keylen + 1 + strlen(body) + 1;
+        char *s = (char *)xmalloc(len);
+        snprintf(s, len, "BASH_FUNC_%s%%%%=%s", name, body);
+        xfree(body);
+        env[n++] = s;
+    }
+    env[n] = NULL;
+    if (count) *count = n;
+    return env;
+}
+
+/* 解析父进程传下来的 BASH_FUNC_name%%=() { ... }。只接受单个函数定义，
+   防止被篡改的环境值夹带额外命令。 */
+int func_import_env(functab *ft, const char *name, const char *body) {
+    if (!name || !*name || !body) return 0;
+    while (*body == ' ' || *body == '\t' || *body == '\r' || *body == '\n') body++;
+    if (strncmp(body, "()", 2) != 0) return 0;
+    size_t nl = strlen(name), bl = strlen(body);
+    char *src = (char *)xmalloc(nl + bl + 3);
+    memcpy(src, name, nl);
+    src[nl] = ' ';
+    memcpy(src + nl + 1, body, bl + 1);
+    char *err = NULL;
+    token *t = lex_line(src, &err);
+    int ok = 0;
+    if (t) {
+        cmdlist *l = parse_list(t, &err);
+        token_free(t);
+        if (l && !err && l->first && !l->first->next) {
+            andor *a = l->first;
+            if (!a->background && a->conj == CONJ_NONE && a->pl &&
+                arcarr_count(a->pl->cmds) == 1) {
+                cmd *c = (cmd *)arcarr_get(a->pl->cmds, 0);
+                if (c && c->kind == CK_FUNCDEF && c->sub && !c->redirs &&
+                    c->fn_name && strcmp(astr_cstr(c->fn_name), name) == 0) {
+                    func_set(ft, name, (cmdlist *)arc_retain_as(cmdlist, c->sub));
+                    shell_func *f = func_find(ft, name);
+                    if (f) f->exported = 1;
+                    ok = 1;
+                }
+            }
+        }
+        cmdlist_free(l);
+    }
+    if (err) xfree(err);
+    xfree(src);
+    return ok;
 }

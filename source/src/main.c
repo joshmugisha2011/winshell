@@ -71,13 +71,27 @@ static void import_environment(shell *sh) {
         char *eq = strchr(u, '=');
         if (eq && eq != u) {
             *eq = 0;
-            /* Windows 环境变量名大小写不敏感，实际块里常见 `Path`、`Temp`；
-               shell 变量是大小写敏感的，若原样导入，$PATH 会找不到而退回到
-               内置的三项默认值，git/curl 等外部命令就全部“command not found”。
-               导入时统一转成大写，与 Git Bash 等 Windows shell 的观感一致。 */
-            for (char *q = u; *q; q++)
-                if (*q >= 'a' && *q <= 'z') *q = (char)(*q - 'a' + 'A');
-            var_set_exported_raw(&sh->vars, u, eq + 1, 1);
+            /* bash 的导出函数以 BASH_FUNC_name%%=() { ... } 的形式放在环境里；
+               必须在统一转大写之前识别并转成函数，否则变量名会被改坏，子
+               shell 也会把它当成普通变量。 */
+            size_t klen = strlen(u);
+            if (strncmp(u, "BASH_FUNC_", 10) == 0 && klen > 12 &&
+                strcmp(u + klen - 2, "%%") == 0) {
+                size_t nlen = klen - 12;
+                char *fn = (char *)xmalloc(nlen + 1);
+                memcpy(fn, u + 10, nlen);
+                fn[nlen] = 0;
+                func_import_env(&sh->funcs, fn, eq + 1);
+                xfree(fn);
+            } else {
+                /* Windows 环境变量名大小写不敏感，实际块里常见 `Path`、`Temp`；
+                   shell 变量是大小写敏感的，若原样导入，$PATH 会找不到而退回到
+                   内置的三项默认值，git/curl 等外部命令就全部“command not found”。
+                   导入时统一转成大写，与 Git Bash 等 Windows shell 的观感一致。 */
+                for (char *q = u; *q; q++)
+                    if (*q >= 'a' && *q <= 'z') *q = (char)(*q - 'a' + 'A');
+                var_set_exported_raw(&sh->vars, u, eq + 1, 1);
+            }
         }
         xfree(u);
         p += len + 1;

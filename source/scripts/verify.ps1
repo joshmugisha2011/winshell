@@ -177,6 +177,39 @@ try {
     Remove-Item -LiteralPath $permDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host '[verify] export -f function export and import (1.3.8)' -ForegroundColor Cyan
+$funcOut = & $shell -c 'f() { echo F; }; g() { echo G; }; export -f f; export -f; echo MARK1; declare -F; declare -fx g; echo MARK2; declare -F g; export -nf f; echo MARK3; declare -F; declare +x -f g; echo MARK4; declare -F' 2>&1
+if ($LASTEXITCODE -ne 0) { throw "export -f smoke command failed (exit=$LASTEXITCODE)" }
+$funcText = ($funcOut | Out-String)
+foreach ($needle in @('declare -fx f', 'declare -fx g', 'declare -f f', 'declare -f g')) {
+    if ($funcText -notmatch [regex]::Escape($needle)) { throw "export -f output missing '$needle': $funcText" }
+}
+if ($funcText -notmatch '(?s)MARK2\s+declare -fx g\s+MARK3') { throw "declare -fx did not mark g exported: $funcText" }
+if ($funcText -notmatch '(?s)MARK4\s+declare -f f\s+declare -f g') { throw "export -nf / declare +x -f did not clear export flags: $funcText" }
+$childCommand = "f() { echo child-ok; }; export -f f; '$shell' -c 'f'"
+$childOut = (& $shell -c $childCommand 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $childOut -ne 'child-ok') {
+    throw "export -f child propagation failed (exit=$LASTEXITCODE; output=$childOut)"
+}
+$importOut = & $shell -c 'f() { echo F; }; export -f f; echo MARK; env | grep BASH_FUNC_f; printenv "BASH_FUNC_f%%"' 2>&1
+if ($LASTEXITCODE -ne 0 -or (($importOut | Out-String) -notmatch 'BASH_FUNC_f%%=\(\) \{')) {
+    throw "env/printenv did not expose exported function: $($importOut -join '|')"
+}
+${env:BASH_FUNC_imported_probe%%} = '() { echo from-env; }'
+try {
+    $envImportOut = (& $shell -c 'imported_probe; declare -F imported_probe; unset -f imported_probe; declare -F imported_probe' 2>&1 | Out-String)
+    $envImportCode = $LASTEXITCODE
+} finally {
+    Remove-Item -LiteralPath 'Env:BASH_FUNC_imported_probe%%' -ErrorAction SilentlyContinue
+}
+if ($envImportOut -notmatch 'from-env' -or $envImportOut -notmatch 'declare -fx imported_probe') {
+    throw "BASH_FUNC environment import failed: $envImportOut"
+}
+& $shell -c 'export -f missing_function' 2>$null
+if ($LASTEXITCODE -eq 0) { throw 'export -f accepted a missing function' }
+& $shell -c 'declare -fx missing_function' 2>$null
+if ($LASTEXITCODE -eq 0) { throw 'declare -fx accepted a missing function' }
+
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

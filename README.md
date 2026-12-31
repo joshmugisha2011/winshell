@@ -32,7 +32,7 @@ WinShell 走第三条路：**原生 Win32 进程，自己实现 shell 的解析�
 
 ## 30 秒上手
 
-1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.7-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
+1. 从 [Releases](https://github.com/yunfan007/winshell/releases/latest) 下载 `winshell-1.3.8-setup.exe`，双击安装（安装器声明了 `requireAdministrator`，会直接弹 UAC 以管理员身份启动）；
 2. 打开一个新终端，输入 `winshell`；也可以在 `Win+R` 里输入 `WinShell`，或在 Windows Terminal 的配置文件列表里选择 WinShell；
 3. 试试这些：
 
@@ -69,7 +69,7 @@ minesweeper -r 6 -c 6 -m 5
 | **111 个命令** | 覆盖文件与目录、文本处理、进程与系统、校验与编码、终端控制、关于与娱乐等；清单见 `help` 或说明书第 6 章 |
 | **关于、彩蛋与小游戏** | `about` 打印版本、作者、协议、仓库与实时的命令数量；`fortune` 随机打印内置中英文短句（`-i` 指定编号、`-l` 列出全部）；`cowsay` 把文字或标准输入放进对话气泡，按 UTF-8 显示宽度自动折行（`fortune \| cowsay` 一键组合）；`guess`（猜数字）、`rps`（石头剪刀布）、`tictactoe`（井字棋）、`minesweeper`（扫雷）是四个纯内置小游戏，支持 `-s 种子` 复现，不联网、不读写文件 |
 | **48 个内建** | `cd` `export` `declare` `readonly` `read` `test` `eval` `source` `jobs` 等，语义按 POSIX，清单用 `help` 查看 |
-| **完整语法** | 引号与转义、`${v:-x}` 系列、`$(...)`、`$((...))`、`<<` / `<<-` / `<<<`、`&&` `\|\|`、`if` `for` `while` `case`、函数与 `local`、变量属性（`declare`/`typeset`/`readonly`、`-i` 整数/算术、`-l`/`-u` 大小写、`-t` trace、`-a` 索引数组、`-A` 关联数组、只读、导出与 nameref 引用、`+n/+x/+i/+l/+u/+t` 清除与解除引用属性、`+a/+A` 数组属性清除规则、`declare -f/-F` 函数查看、`export -n` 取消导出、数组基名标量取 `a[0]`）、完整数组语义（`declare/local -a/-A arr=(...)`、显式下标复合赋值 `a=([2]=two [5]=five)` 与自动下标混合、动态下标 / 算术下标、`${!a[@]}` 键枚举、`${a[idx]:=v}` 默认赋值、nameref 数组、关联数组字符串键 `m[k]=v` / `m=([key]=value)` / 键枚举 / 按值查询、空数组基元数据 `declare -a e=()` 与局部数组帧恢复）
+| **完整语法** | 引号与转义、`${v:-x}` 系列、`$(...)`、`$((...))`、`<<` / `<<-` / `<<<`、`&&` `\|\|`、`if` `for` `while` `case`、函数与 `local`、变量属性（`declare`/`typeset`/`readonly`、`-i` 整数/算术、`-l`/`-u` 大小写、`-t` trace、`-a` 索引数组、`-A` 关联数组、只读、导出与 nameref 引用、`+n/+x/+i/+l/+u/+t` 清除与解除引用属性、`+a/+A` 数组属性清除规则、`declare -f/-F` 函数查看、`export -n` 取消导出、`export -f` / `declare -fx` 函数导出与环境导入、数组基名标量取 `a[0]`）、完整数组语义（`declare/local -a/-A arr=(...)`、显式下标复合赋值 `a=([2]=two [5]=five)` 与自动下标混合、动态下标 / 算术下标、`${!a[@]}` 键枚举、`${a[idx]:=v}` 默认赋值、nameref 数组、关联数组字符串键 `m[k]=v` / `m=([key]=value)` / 键枚举 / 按值查询、空数组基元数据 `declare -a e=()` 与局部数组帧恢复）
 | **文本处理** | `grep` / `sed` / `awk` / `sort` / `cut` / `tr` / `find` / `xargs` 常用选项齐全；`awk` 支持字段、模式、`BEGIN`/`END`、数组、`getline`、输出重定向与自定义函数，以及 `-f/-e`、`ARGV/ARGC`、`ENVIRON`、`system()`、`nextfile`、单字符/段落/多字符与正则 `RS`、`RT`、`sprintf()`、`match()`（含第三参数数组、`RSTART`/`RLENGTH`）、`rand()`/`srand()`、`atan2()` 与 `SUBSEP` 多维下标 |
 | **真实管道** | 段间用匿名管道连接，`yes \| head` 不会互锁；重定向支持 `2>&1`、`&>`、`<>`；进程替换 `<(...)` / `>(...)` 用每进程命名管道流式传输，不落临时文件 |
 | **sudo / su** | 密码交给 Windows 的 `LogonUserW` 校验；`sudo` 令牌 5 分钟，`su` 不过期并进入 root 上下文 |
@@ -154,7 +154,7 @@ cd source
 # 主程序与守护进程 -> build\winshell.exe, build\winshelld.exe
 pwsh -NoProfile -File .\build.ps1
 
-# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.7-setup.exe
+# 安装器（GCC + GNU 宿主 Rust；会内嵌上面两个 exe）-> ..\build\winshell-1.3.8-setup.exe
 pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 
 # 或直接调 cargo（源码路径须为纯 ASCII；中文路径下请用上面的 build-menu.ps1，
@@ -162,7 +162,7 @@ pwsh -NoProfile -File .\build-menu.ps1 -Only installer
 cd installer
 cargo build --release --locked
 
-# 说明书 -> build\winshell-manual-1.3.7.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
+# 说明书 -> build\winshell-manual-1.3.8.pdf（build-menu.ps1 会自动多遍直到交叉引用稳定）
 # 手动编译时至少要跑两遍；若日志仍提示 Rerun，再补一遍
 cd ..\tex\manual
 xelatex -interaction=nonstopmode winshell-manual.tex
@@ -200,7 +200,7 @@ build/          最新安装包与 PDF
 ## 已知边界
 
 - `coproc` 协进程未实现；`awk` 的真正的嵌套数组 `a[i][j]`（经典 `a[i,j]`/`SUBSEP` 多维下标已可用）与 `|`/`&` 协进程也未实现；`awk` 的可空正则 `RS`（如 `a*`）会忽略零长匹配，只按非空匹配切分；
-- `declare`/`typeset`/`local` 支持 `-p/-g/-n/-r/-x/-i/-l/-u/-t/-a/-A/-f/-F` 与 `+n/+x/+i/+l/+u/+t` 清除/解除属性以及 `+a/+A` 的 bash 数组属性清除规则，`export -n` 已实现；`declare -a/-A arr=(...)`、空数组 `a=()` 基元数据、关联数组与局部数组帧恢复已实现；暂不支持 `export -f` 函数导出以及 `declare -fx` 这类组合，显式负下标字面量错误的退出状态与 `declare +nt` 在目标不存在时的 trace 细节尚未完全对齐，`declare -p` 数组按分组打印（关联数组键枚举按字典序而非 bash 内部哈希顺序），详见 `man declare` 与说明书第 5、6 章；
+- `declare`/`typeset`/`local` 支持 `-p/-g/-n/-r/-x/-i/-l/-u/-t/-a/-A/-f/-F` 与 `+n/+x/+i/+l/+u/+t` 清除/解除属性以及 `+a/+A` 的 bash 数组属性清除规则，`export -n` 已实现；`declare -a/-A arr=(...)`、空数组 `a=()` 基元数据、关联数组与局部数组帧恢复已实现；`export -f` / `export -nf` 与 `declare -fx` / `declare +x -f` 已实现，函数以 `BASH_FUNC_名字%%=() { ... }` 环境格式传给子 WinShell 与 Git Bash；暂不支持 `declare +fx` 这类合并清除写法的全部 Bash 边缘差异，显式负下标字面量错误的退出状态与 `declare +nt` 在目标不存在时的 trace 细节尚未完全对齐，`declare -p` 数组按分组打印（关联数组键枚举按字典序而非 bash 内部哈希顺序），详见 `man declare` 与说明书第 5、6 章；
 - 进程替换路径是命名管道设备路径（`\\.\pipe\winshell-ps-...`）；像 `cmd /c type` 这种先探测文件属性再打开的外部消费者可能消耗单实例管道而报 `All pipe instances are busy.`，shell 自身重定向与 applet 正常；
 - Windows 没有原生 POSIX 权限位：WinShell 把完整模式写进 NTFS 备用数据流 `文件:winshell.mode`，`chmod` 的读/写/执行位与目录 `w+x` 会约束文件打开、外部程序启动及 cp/mv/rm/mkdir/rmdir/touch/ln/truncate/shred 等文件操作；不支持 ADS 的 FAT/部分网络盘上退化为只读属性与扩展名推断，模式位无法持久化，显式 root 上下文（`su`/守护进程）绕过读写位检查；
 - `fmt` 的断行是代价最优算法，极端宽度下与 GNU 的贪心结果不同；

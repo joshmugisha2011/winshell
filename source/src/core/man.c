@@ -1050,7 +1050,7 @@ static const ws_doc g_docs[] = {
 
 {"declare", "声明变量与属性",
  "declare [-p] [-g] [-n|-r|-x|-i|-l|-u|-t|-a|-A] [NAME[=值]...]\n"
- "declare -f [NAME...] | declare -F [NAME...]",
+ "declare -f [NAME...] | declare -F [NAME...] | declare -fx [NAME...]",
  "声明变量并设置属性；函数内默认创建局部变量（-g 强制全局），顶层默认操作全局变量。\n"
  "不带操作数时按 set 风格列出变量与值。",
  "  -p  打印变量声明：declare --/-i/-n/-r/-t/-x/-l/-u name=\"值\"；索引数组打印为 declare -a arr=([0]=\"...\" ...)，\n"
@@ -1075,10 +1075,15 @@ static const ws_doc g_docs[] = {
  "  +a/+A  清除数组属性：对对应类型的数组（+a 对索引数组、+A 对关联数组）报错并返回 1，\n"
  "      对另一种数组类型或普通变量是空操作（与 bash 一致）\n"
  "  -f  打印函数定义（无名字列出全部；缺失名字报错并返回 1）\n"
- "  -F  只打印函数名；无名字时每行 declare -f 名字；带名字时缺失名字报错并返回 1\n"
+ "  -F  只打印函数名；无名字时每行 declare -f/-fx 名字；带名字时缺失名字报错并返回 1\n"
+ "  -fx / -x -f  把已有函数标记为导出（可被声明合并，如 declare -fx f）；缺失函数报错并返回 1\n"
+ "  -p -f  打印函数源码；导出的函数额外打印 declare -fx 名字；无名字时列出全部函数\n"
+ "  +x -f  清除函数的导出属性（函数定义保留）\n"
  "  多个标志可合并，如 declare -rx NAME=值、declare -ilx NAME=值、declare -ar arr=(x y)\n"
  "  （标志打印顺序 标量 i,n,r,t,x,l/u；数组 a/A 后接 r,t,x）",
- "declare 与 typeset 完全等价。-f/-F 只能单独用于列函数，不支持 -fx/-fF 等组合，也未实现 export -f 函数导出。\n"
+ "declare 与 typeset 完全等价。函数导出标记保存在函数条目上，经 BASH_FUNC_名字%%\n"
+ "环境变量传给子进程，子 WinShell 与 Git Bash 都能导入；导出函数被重新定义时保留导出属性，\n"
+ "unset -f 删除函数时同步从后续子进程环境中消失。\n"
  "declare -p 的数组按分组形式输出，不保留元素级属性。\n"
  "对已有 nameref 做不带 -n 的声明会作用于目标；带 -n 的声明操作引用自身并可重定向或转换引用。\n"
  "循环引用在读取时静默为空，赋值/写只读时报错；被局部遮蔽的全局 nameref 上用 declare -g 带值赋值会保守报循环错误。\n"
@@ -1101,7 +1106,7 @@ static const ws_doc g_docs[] = {
  "typeset -f [NAME...] | typeset -F [NAME...]",
  "与 declare 完全等价的别名，用于兼容 ksh/bash 风格脚本。",
  "  选项与语义同 declare：-p -g -n -r -x -i -l -u -t -a -A -f -F 以及 +n/+x/+i/+l/+u/+t 清除属性与 +a/+A",
- "选项与边界同 declare；-f/-F 仅用于列出函数。",
+ "选项与边界同 declare；-f/-F 列出函数，-fx/-x -f/+x -f 设置或清除函数导出。",
  "declare(1) local(1) readonly(1)"},
 
 {"readonly", "标记只读变量",
@@ -1128,14 +1133,19 @@ static const ws_doc g_docs[] = {
  "跳过本次循环剩余的语句，进入下一轮（或指定层的下一轮）。",
  NULL, "层数超过当前嵌套深度时按最外层处理。", "break(1)"},
 
-{"export", "标记导出变量",
- "export [-pn] [NAME[=值]...]",
+{"export", "标记导出变量或函数",
+ "export [-pn] [NAME[=值]...]\n"
+ "export -f [FUNC...] | export -nf FUNC...",
  "把变量标记为导出并放进子进程环境；不带操作数时（含 -n）列出已导出变量。\n"
- "如果名字是 nameref，则导出/取消导出其指向的目标（引用本身不进环境）。",
+ "使用 -f 时操作 shell 函数：把函数以 BASH_FUNC_名字%%=() { ... } 放入子进程环境，\n"
+ "子 WinShell 与 Git Bash 都能导入并直接调用；如果名字是 nameref，则导出/取消导出其指向的目标（引用本身不进环境）。",
  "  -p  以可重用的 declare -x 形式列出（带属性变量保留 -ix/-xl 等标志）\n"
  "  -n  取消导出；NAME=值 会赋值并保持未导出；不存在的名字静默成功，空 nameref 返回 0；\n"
- "      执行赋值时同样遵守目标的整数/大小写属性",
- "尚未实现 export -f/-nf（函数导出）；-f 等未支持选项报 invalid option 并返回 2。\n"
+ "      与 -f 连用（-nf）清除函数导出属性但保留函数定义；执行赋值时同样遵守目标的整数/大小写属性\n"
+ "  -f  操作函数：export -f 名字... 标记导出，export -f 无操作数列出导出函数的源码与 declare -fx 行；\n"
+ "      不存在或不是函数的名字报 not a function 并返回 1",
+ "export -f 导出的函数在子进程启动时从环境中的 BASH_FUNC_名字%% 导入；重新定义函数保留导出属性，\n"
+ "unset -f 删除函数后不再传给后续子进程；env/printenv 也显示这些环境条目。\n"
  "对只读变量改值会报错；export -n 可取消已导出只读变量的导出标志。",
  "declare(1) unset(1) printenv(1)"},
 
@@ -1146,7 +1156,8 @@ static const ws_doc g_docs[] = {
  "  -f  只删除函数\n"
  "  -n  只删除 nameref 引用本身，不改动目标；对普通变量无操作",
  "对只读变量会报错并返回 1 且保留变量；删除 nameref（不带 -n）会同时删除引用条目与目标；\n"
- "删除数组元素请写带引号的 name[下标] 形式（如 unset \"arr[1]\"）。若名字解析成循环引用会报错。",
+ "删除数组元素请写带引号的 name[下标] 形式（如 unset \"arr[1]\"）。若名字解析成循环引用会报错。\n"
+ "unset -f 删除导出函数后，它不再出现在后续子进程环境与 export -f 列表中。",
  "declare(1) export(1) set(1)"},
 
 {"set", "显示或设置变量",
