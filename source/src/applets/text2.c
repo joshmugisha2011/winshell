@@ -1357,10 +1357,16 @@ static const char *nl_value(int argc, char **argv, int *i, const char *a) {
     return NULL;
 }
 
-/* nl — 给行加编号。
- * 用法：nl [-b 风格] [文件...]
- * 要点：默认只给非空行编号。
- */
+static int nl_parse_int(const char *v, int *out) {
+    if (!v || !*v) return -1;
+    char *end = NULL;
+    long x = strtol(v, &end, 10);
+    if (!end || end == v || *end || x < -2147483647L || x > 2147483647L) return -1;
+    *out = (int)x;
+    return 0;
+}
+
+/* nl — 给行编号。逐行流式处理；多个文件共享同一编号序列。 */
 int applet_nl(int argc, char **argv) {
     int number_style = 't'; /* -b a 全部行；t 只非空行；n 不编号 */
     int start = 1, increment = 1, width = 6;
@@ -1374,71 +1380,112 @@ int applet_nl(int argc, char **argv) {
             i++;
             break;
         }
+        if (a[1] == '-') {
+            errf("nl: unrecognized option '%s'\n", a);
+            return 1;
+        }
         const char *v = NULL;
         switch (a[1]) {
         case 'b':
             v = nl_value(argc, argv, &i, a);
-            if (v && (v[0] == 'a' || v[0] == 't' || v[0] == 'n')) number_style = v[0];
+            if (!v) { errf("nl: option requires an argument -- 'b'\n"); return 1; }
+            if (strlen(v) != 1 || (v[0] != 'a' && v[0] != 't' && v[0] != 'n')) {
+                errf("nl: invalid body numbering style: '%s'\n", v);
+                return 1;
+            }
+            number_style = v[0];
             break;
         case 'v':
             v = nl_value(argc, argv, &i, a);
-            if (v) start = atoi(v);
+            if (!v) { errf("nl: option requires an argument -- 'v'\n"); return 1; }
+            if (nl_parse_int(v, &start) < 0) {
+                errf("nl: invalid starting line number: '%s'\n", v);
+                return 1;
+            }
             break;
         case 'i':
             v = nl_value(argc, argv, &i, a);
-            if (v) increment = atoi(v);
+            if (!v) { errf("nl: option requires an argument -- 'i'\n"); return 1; }
+            if (nl_parse_int(v, &increment) < 0) {
+                errf("nl: invalid line number increment: '%s'\n", v);
+                return 1;
+            }
             break;
         case 'w':
             v = nl_value(argc, argv, &i, a);
-            if (v) width = atoi(v);
+            if (!v) { errf("nl: option requires an argument -- 'w'\n"); return 1; }
+            if (nl_parse_int(v, &width) < 0 || width <= 0 || width > 1000000) {
+                errf("nl: invalid line number field width: '%s'\n", v);
+                return 1;
+            }
             break;
         case 's':
             v = nl_value(argc, argv, &i, a);
-            if (v) sep = v;
+            if (!v) { errf("nl: option requires an argument -- 's'\n"); return 1; }
+            sep = v;
             break;
         case 'n':
             v = nl_value(argc, argv, &i, a);
-            if (v) {
-                if (strcmp(v, "ln") == 0) numfmt = 'l';
-                else if (strcmp(v, "rz") == 0) numfmt = 'z';
-                else numfmt = 'r';
+            if (!v) { errf("nl: option requires an argument -- 'n'\n"); return 1; }
+            if (strcmp(v, "ln") == 0) numfmt = 'l';
+            else if (strcmp(v, "rz") == 0) numfmt = 'z';
+            else if (strcmp(v, "rn") == 0) numfmt = 'r';
+            else {
+                errf("nl: invalid line numbering format: '%s'\n", v);
+                return 1;
             }
             break;
         default:
-            break;
+            errf("nl: invalid option -- '%c'\n", a[1]);
+            return 1;
         }
     }
-    const char *path = (i < argc) ? argv[i] : "-";
-    HANDLE h;
-    if (fs_open_read(path, &h) < 0) {
-        errf("nl: %s: %s\n", path, ws_strerror());
-        return 1;
-    }
-    strbuf sb;
-    sb_init(&sb);
-    fs_read_all(h, &sb);
-    if (h != ws_io->in) fs_close(h);
-    strvec lines;
-    sv_init(&lines);
-    split_lines(sb.data ? sb.data : "", sb.len, &lines);
+    int status = 0;
     int num = start;
-    for (size_t k = 0; k < lines.count; k++) {
-        int blank = lines.items[k][0] == 0;
-        if (number_style == 'a' || (number_style == 't' && !blank)) {
-            if (numfmt == 'l') outf("%-*d%s%s\n", width, num, sep, lines.items[k]);
-            else if (numfmt == 'z') outf("%0*d%s%s\n", width, num, sep, lines.items[k]);
-            else outf("%*d%s%s\n", width, num, sep, lines.items[k]);
-            num += increment;
-        } else {
-            /* GNU 不给空行编号时也不打分隔符：宽度个空格再多一个空格，再输出原文 */
-            outf("%*s %s\n", width, "", lines.items[k]);
+    int nfiles = argc - i;
+    int first = nfiles ? i : 0;
+    int last = nfiles ? argc : 1;
+    for (int fi = first; fi < last; fi++) {
+        const char *path = nfiles ? argv[fi] : "-";
+        HANDLE h;
+        if (fs_open_read(path, &h) < 0) {
+            errf("nl: %s: %s\n", path, ws_strerror());
+            status = 1;
+            continue;
         }
+        text_reader r;
+        text_reader_init(&r, h);
+        strbuf line;
+        sb_init(&line);
+        for (;;) {
+            int rc = text_reader_line(&r, &line, NULL);
+            if (rc < 0) {
+                errf("nl: %s: %s\n", path, ws_strerror());
+                status = 1;
+                break;
+            }
+            if (rc == 0) break;
+            const char *text = line.data ? line.data : "";
+            int blank = text[0] == 0;
+            if (number_style == 'a' || (number_style == 't' && !blank)) {
+                if (numfmt == 'l') outf("%-*d%s%s\n", width, num, sep, text);
+                else if (numfmt == 'z') outf("%0*d%s%s\n", width, num, sep, text);
+                else outf("%*d%s%s\n", width, num, sep, text);
+                num += increment;
+            } else {
+                /* GNU 不给空行编号时也不打分隔符：宽度个空格再多一个空格，再输出原文 */
+                outf("%*s %s\n", width, "", text);
+            }
+            io_flush(ws_io);
+            if (ws_pipe_broken()) { status = 141; break; }
+            if (ws_cancel_requested()) { status = 130; break; }
+        }
+        sb_free(&line);
+        if (h != ws_io->in) fs_close(h);
+        if (status == 141 || status == 130) break;
     }
-    sv_free(&lines);
-    sb_free(&sb);
-    return 0;
+    return status;
 }
-
 /* fold — 强制折行。
  * 用法：fold [-w 宽度] [文件...]
  * 要点：按宽度折行且不拆开 UTF-8 码点。
@@ -1883,30 +1930,40 @@ int applet_expand(int argc, char **argv) {
             }
             continue;
         }
-        if (a[1] == 't') {
-            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
-            if (!v) {
-                errf("expand: option requires an argument -- 't'\n");
-                tabstops_free(&ts);
-                return 1;
-            }
-            if (tabstops_parse(v, &ts) != 0) {
-                errf("expand: invalid tab size: '%s'\n", v);
-                return 1;
-            }
-            continue;
+        if (a[0] == '-' && a[1] == '-') {
+            errf("expand: unrecognized option '%s'\n", a);
+            tabstops_free(&ts);
+            return 1;
         }
-        if (a[1] == 'i' && !a[2]) {
-            initial = 1;
-            continue;
+        for (const char *p = a + 1; *p; p++) {
+            if (*p == 'i') {
+                initial = 1;
+                continue;
+            }
+            if (*p == 't') {
+                const char *v = p[1] ? p + 1 : (i + 1 < argc ? argv[++i] : NULL);
+                if (!v) {
+                    errf("expand: option requires an argument -- 't'\n");
+                    tabstops_free(&ts);
+                    return 1;
+                }
+                if (tabstops_parse(v, &ts) != 0) {
+                    errf("expand: invalid tab size: '%s'\n", v);
+                    return 1;
+                }
+                break;
+            }
+            errf("expand: invalid option -- '%c'\n", *p);
+            tabstops_free(&ts);
+            return 1;
         }
-        break;
     }
     int status = 0;
     int col = 0;
     int lead = 1; /* 本行到此为止只有空白：-i 只展开这一段里的制表符 */
     strbuf outb;
     sb_init(&outb);
+    char buf[65536];
     int nfiles = argc - i;
     int first = nfiles ? i : 0;
     int last = nfiles ? argc : 1;
@@ -1918,36 +1975,48 @@ int applet_expand(int argc, char **argv) {
             status = 1;
             continue;
         }
-        strbuf sb;
-        sb_init(&sb);
-        fs_read_all(h, &sb);
-        if (h != ws_io->in) fs_close(h);
-        for (size_t k = 0; k < sb.len; k++) {
-            char c = sb.data[k];
-            if (c == '\t' && (!initial || lead)) {
-                int nxt = tabstops_next(&ts, col);
-                int spaces = (nxt > col) ? (nxt - col) : 1;
-                for (int s = 0; s < spaces; s++) sb_addc(&outb, ' ');
-                col += spaces;
-            } else {
-                sb_addc(&outb, c);
-                if (c == '\n') {
-                    col = 0;
-                    lead = 1;
+        for (;;) {
+            size_t got = 0;
+            int rc = fs_read_chunk(h, buf, sizeof buf, &got);
+            if (rc < 0) {
+                errf("expand: %s: %s\n", path, ws_strerror());
+                status = 1;
+                break;
+            }
+            if (rc == 0) break;
+            for (size_t k = 0; k < got; k++) {
+                char c = buf[k];
+                if (c == '\t' && (!initial || lead)) {
+                    int nxt = tabstops_next(&ts, col);
+                    int spaces = (nxt > col) ? (nxt - col) : 1;
+                    for (int s = 0; s < spaces; s++) sb_addc(&outb, ' ');
+                    col += spaces;
                 } else {
-                    col++;
-                    if (c != ' ' && c != '\t') lead = 0;
+                    sb_addc(&outb, c);
+                    if (c == '\n') {
+                        col = 0;
+                        lead = 1;
+                    } else {
+                        col++;
+                        if (c != ' ' && c != '\t') lead = 0;
+                    }
                 }
             }
+            if (outb.len) {
+                io_write(ws_io, 0, outb.data, outb.len);
+                io_flush(ws_io);
+                outb.len = 0;
+            }
+            if (ws_pipe_broken()) { status = 141; break; }
+            if (ws_cancel_requested()) { status = 130; break; }
         }
-        sb_free(&sb);
+        if (h != ws_io->in) fs_close(h);
+        if (status == 141 || status == 130) break;
     }
-    io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
     sb_free(&outb);
     tabstops_free(&ts);
     return status;
 }
-
 /* unexpand — 空格转制表符。
  * 用法：unexpand [-a] [-t 制表位列表] [--first-only] [文件...]
  * 要点：默认只转换行首空白；空白段（空格和已有制表符混合）按列范围整体
@@ -1959,6 +2028,10 @@ int applet_unexpand(int argc, char **argv) {
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
+        if (strcmp(a, "--") == 0) {
+            i++;
+            break;
+        }
         if (strcmp(a, "--first-only") == 0) {
             first_only = 1;
             continue;
@@ -2003,6 +2076,7 @@ int applet_unexpand(int argc, char **argv) {
     sb_init(&outb);
     int col = 0, in_run = 0, run_start = 0;
     int line_start = 1; /* leading blanks are converted even without -a */
+    char buf[65536];
     int nfiles = argc - i;
     int first = nfiles ? i : 0;
     int last = nfiles ? argc : 1;
@@ -2014,57 +2088,73 @@ int applet_unexpand(int argc, char **argv) {
             status = 1;
             continue;
         }
-        strbuf sb;
-        sb_init(&sb);
-        fs_read_all(h, &sb);
-        if (h != ws_io->in) fs_close(h);
-        for (size_t k = 0; k < sb.len; k++) {
-            char c = sb.data[k];
-            if ((c == ' ' || c == '\t') && (all || line_start)) {
-                if (!in_run) {
-                    in_run = 1;
-                    run_start = col;
+        for (;;) {
+            size_t got = 0;
+            int rc = fs_read_chunk(h, buf, sizeof buf, &got);
+            if (rc < 0) {
+                errf("unexpand: %s: %s\n", path, ws_strerror());
+                status = 1;
+                break;
+            }
+            if (rc == 0) break;
+            for (size_t k = 0; k < got; k++) {
+                char c = buf[k];
+                if ((c == ' ' || c == '\t') && (all || line_start)) {
+                    if (!in_run) {
+                        in_run = 1;
+                        run_start = col;
+                    }
+                    if (c == ' ') {
+                        col++;
+                    } else {
+                        int nxt = tabstops_next(&ts, col);
+                        col = (nxt > col) ? nxt : col + 1;
+                    }
+                    continue;
                 }
-                if (c == ' ') {
-                    col++;
+                if (in_run) {
+                    tabstops_emit_run(&outb, &ts, run_start, col);
+                    in_run = 0;
+                }
+                if (c == '\n') {
+                    sb_addc(&outb, '\n');
+                    col = 0;
+                    line_start = 1;
+                } else if (c == ' ' || c == '\t') {
+                    /* 不可转换区域的空白原样保留，但仍要推进列号 */
+                    sb_addc(&outb, c);
+                    if (c == '\t') {
+                        int nxt = tabstops_next(&ts, col);
+                        col = (nxt > col) ? nxt : col + 1;
+                    } else {
+                        col++;
+                    }
                 } else {
-                    int nxt = tabstops_next(&ts, col);
-                    col = (nxt > col) ? nxt : col + 1;
-                }
-                continue;
-            }
-            if (in_run) {
-                tabstops_emit_run(&outb, &ts, run_start, col);
-                in_run = 0;
-            }
-            if (c == '\n') {
-                sb_addc(&outb, '\n');
-                col = 0;
-                line_start = 1;
-            } else if (c == ' ' || c == '\t') {
-                /* 不可转换区域的空白原样保留，但仍要推进列号 */
-                sb_addc(&outb, c);
-                if (c == '\t') {
-                    int nxt = tabstops_next(&ts, col);
-                    col = (nxt > col) ? nxt : col + 1;
-                } else {
+                    sb_addc(&outb, c);
                     col++;
+                    line_start = 0;
                 }
-            } else {
-                sb_addc(&outb, c);
-                col++;
-                line_start = 0;
             }
+            if (outb.len) {
+                io_write(ws_io, 0, outb.data, outb.len);
+                io_flush(ws_io);
+                outb.len = 0;
+            }
+            if (ws_pipe_broken()) { status = 141; break; }
+            if (ws_cancel_requested()) { status = 130; break; }
         }
-        sb_free(&sb);
+        if (h != ws_io->in) fs_close(h);
+        if (status == 141 || status == 130) break;
     }
     if (in_run) tabstops_emit_run(&outb, &ts, run_start, col);
-    io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
+    if (outb.len) {
+        io_write(ws_io, 0, outb.data, outb.len);
+        io_flush(ws_io);
+    }
     sb_free(&outb);
     tabstops_free(&ts);
     return status;
 }
-
 /* ------------------------------------------------- dos2unix / unix2dos */
 
 static int convert_line_endings(const char *path_in, int to_unix) {

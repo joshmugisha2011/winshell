@@ -486,6 +486,48 @@ if ($LASTEXITCODE -ne 1 -or $foldBad -notmatch 'invalid number of columns') {
     throw "fold zero width check failed: exit=$LASTEXITCODE output=$foldBad"
 }
 
+Write-Host '[verify] nl/expand/unexpand fixes and streaming (1.3.17)' -ForegroundColor Cyan
+$nxA = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_nx_a_$PID.txt")
+$nxB = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_nx_b_$PID.txt")
+$nxScript = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_nx_$PID.sh")
+try {
+    [IO.File]::WriteAllText($nxA, "alpha`n`nbeta`n", (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText($nxB, "one`n`ntwo`n", (New-Object Text.UTF8Encoding($false)))
+    $nlOut = (& $shell -c "nl `"$nxA`" `"$nxB`"" 2>&1 | Out-String).TrimEnd()
+    $nlExpected = @("     1`talpha", (' ' * 7), "     2`tbeta", "     3`tone", (' ' * 7), "     4`ttwo") -join "`n"
+    if ($LASTEXITCODE -ne 0 -or ($nlOut -replace "`r`n", "`n") -ne $nlExpected) {
+        throw "nl multi-file regression failed: exit=$LASTEXITCODE output=$nlOut"
+    }
+    $nlScript = @(
+        'coproc expand -t 4',
+        "printf 'a\tb\n' >&`${COPROC[1]}",
+        'IFS= read -r line <&${COPROC[0]}',
+        'printf ''%s\n'' "$line" | od -An -tx1 | tr -d '' \n''',
+        'echo ""',
+        'eval "exec ${COPROC[1]}>&-"',
+        'wait',
+        'coproc unexpand -a',
+        "printf 'a       b\n' >&`${COPROC[1]}",
+        'IFS= read -r line <&${COPROC[0]}',
+        'printf ''%s\n'' "$line" | od -An -tx1 | tr -d '' \n''',
+        'echo ""',
+        'eval "exec ${COPROC[1]}>&-"',
+        'wait'
+    ) -join "`n"
+    [IO.File]::WriteAllText($nxScript, $nlScript, (New-Object Text.UTF8Encoding($false)))
+    $nxOut = (& $shell $nxScript 2>&1 | Out-String).TrimEnd()
+    if ($LASTEXITCODE -ne 0 -or ($nxOut -replace "`r`n", "`n") -ne "61202020620a`n6109620a") {
+        throw "expand/unexpand coproc streaming regression failed: exit=$LASTEXITCODE output=$nxOut"
+    }
+} finally {
+    Remove-Item -LiteralPath $nxA, $nxB, $nxScript -Force -ErrorAction SilentlyContinue
+}
+foreach ($bad in @('nl -b x', 'nl -q', 'nl -w 0', 'nl -n xx', 'expand -q', 'unexpand -q')) {
+    $badOut = (& $shell -c $bad 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 1) {
+        throw "strict option check failed for [$bad]: exit=$LASTEXITCODE output=$badOut"
+    }
+}
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }
