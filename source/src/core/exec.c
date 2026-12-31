@@ -1326,6 +1326,7 @@ int cmd_run_simple(shell *sh, cmd *c, HANDLE in, HANDLE outh, HANDLE errh, int *
        这样 `X=new echo "$X" > "$X"` 的参数和重定向目标都看到旧值。 */
     assign_op *ops = nassign ? (assign_op *)xcalloc((size_t)nassign, sizeof(assign_op)) : NULL;
     int nops = 0;
+    int assign_expand_failed = 0;
     for (word *w = c->assigns; w; w = w->next) {
         assign_op op;
         memset(&op, 0, sizeof(op));
@@ -1338,6 +1339,7 @@ int cmd_run_simple(shell *sh, cmd *c, HANDLE in, HANDLE outh, HANDLE errh, int *
             sv_free(&op.ekeys);
             xfree(name);
             xfree(value);
+            assign_expand_failed = 1;
             continue;
         }
         op.name = name;
@@ -1345,6 +1347,14 @@ int cmd_run_simple(shell *sh, cmd *c, HANDLE in, HANDLE outh, HANDLE errh, int *
         op.append = app;
         op.is_array = is_array;
         ops[nops++] = op;
+    }
+    if (assign_expand_failed) {
+        status = 1;
+        if (!sh->interactive) {
+            sh->exit_requested = 1;
+            sh->exit_code = 1;
+        }
+        goto done;
     }
 
     strvec av;

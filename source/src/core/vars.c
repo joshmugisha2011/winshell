@@ -352,6 +352,9 @@ int var_clear_attrs(varset *vs, const char *name, int attrs) {
         if (ref) {
             if (ref->readonly) return VAR_ERR_READONLY;
             ref->nameref = 0;
+        } else {
+            /* bash：declare +n 对不存在的名字会创建一个未设置的普通变量。 */
+            ensure_var(vs, name);
         }
         attrs &= ~VAR_F_NAMEREF;
         if (!attrs) return VAR_OK;
@@ -371,7 +374,12 @@ int var_clear_attrs(varset *vs, const char *name, int attrs) {
     if (rr == REF_EMPTY) return VAR_ERR_REF;
     if (rr < 0) return VAR_ERR_CIRCULAR;
     var *v = find_var(vs, resolved);
-    if (!v) return VAR_OK;
+    if (!v) {
+        /* bash 的 declare +属性 会在名字不存在时创建未设置的普通变量，
+           `declare +x f; declare -p f` 得到 `declare -- f`。 */
+        ensure_var(vs, resolved);
+        return VAR_OK;
+    }
     /* bash permits clearing export/trace on a readonly variable, but refuses
        to remove readonly/integer/lower/upper attributes. */
     if (v->readonly && (attrs & (VAR_F_READONLY | VAR_F_INTEGER | VAR_F_LOWER | VAR_F_UPPER)))

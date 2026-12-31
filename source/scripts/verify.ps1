@@ -1,4 +1,4 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 <#
 .SYNOPSIS
     Build WinShell and run its lightweight quality checks.
@@ -178,7 +178,7 @@ try {
 }
 
 Write-Host '[verify] export -f function export and import (1.3.8)' -ForegroundColor Cyan
-$funcOut = & $shell -c 'f() { echo F; }; g() { echo G; }; export -f f; export -f; echo MARK1; declare -F; declare -fx g; echo MARK2; declare -F g; export -nf f; echo MARK3; declare -F; declare +x -f g; echo MARK4; declare -F' 2>&1
+$funcOut = & $shell -c 'f() { echo F; }; g() { echo G; }; export -f f; export -f; echo MARK1; declare -F; declare -fx g; echo MARK2; declare -pF g; export -nf f; echo MARK3; declare -F; declare +x -f g; echo MARK4; declare -F' 2>&1
 if ($LASTEXITCODE -ne 0) { throw "export -f smoke command failed (exit=$LASTEXITCODE)" }
 $funcText = ($funcOut | Out-String)
 foreach ($needle in @('declare -fx f', 'declare -fx g', 'declare -f f', 'declare -f g')) {
@@ -197,7 +197,7 @@ if ($LASTEXITCODE -ne 0 -or (($importOut | Out-String) -notmatch 'BASH_FUNC_f%%=
 }
 ${env:BASH_FUNC_imported_probe%%} = '() { echo from-env; }'
 try {
-    $envImportOut = (& $shell -c 'imported_probe; declare -F imported_probe; unset -f imported_probe; declare -F imported_probe' 2>&1 | Out-String)
+    $envImportOut = (& $shell -c 'imported_probe; declare -pF imported_probe; unset -f imported_probe; declare -pF imported_probe' 2>&1 | Out-String)
     $envImportCode = $LASTEXITCODE
 } finally {
     Remove-Item -LiteralPath 'Env:BASH_FUNC_imported_probe%%' -ErrorAction SilentlyContinue
@@ -209,6 +209,32 @@ if ($envImportOut -notmatch 'from-env' -or $envImportOut -notmatch 'declare -fx 
 if ($LASTEXITCODE -eq 0) { throw 'export -f accepted a missing function' }
 & $shell -c 'declare -fx missing_function' 2>$null
 if ($LASTEXITCODE -eq 0) { throw 'declare -fx accepted a missing function' }
+
+Write-Host '[verify] negative array subscript and declare +attr edge cases (1.3.9)' -ForegroundColor Cyan
+$badSubOut = (& $shell -c 'a=(x y); a[-5]=z; echo after' 2>&1 | Out-String)
+$badSubCode = $LASTEXITCODE
+if ($badSubCode -eq 0 -or $badSubOut -match 'after') { throw "bad array subscript assignment did not fail: $badSubOut" }
+if ($badSubOut -notmatch 'a\[-5\]: bad array subscript') { throw "bad array subscript message missing: $badSubOut" }
+$badSubValOut = (& $shell -c 'a=(); ${a[-1]:=v}; echo after' 2>&1 | Out-String)
+if ($LASTEXITCODE -eq 0 -or $badSubValOut -match 'after') { throw "bad array subscript := did not abort: $badSubValOut" }
+$badSubReadOut = (& $shell -c 'a=(x y); echo ${a[-3]}; echo status=$?' 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 0 -or $badSubReadOut -notmatch 'bad array subscript' -or $badSubReadOut -notmatch 'status=0') {
+    throw "bad array subscript read behavior changed: $badSubReadOut"
+}
+$plusAttrOut = (& $shell -c 'declare +nt missing; declare -p missing; declare -n r=ghost; declare +x r; declare -p ghost; declare -p r' 2>&1 | Out-String)
+$plusAttrCode = $LASTEXITCODE
+if ($plusAttrCode -ne 0 -or $plusAttrOut -notmatch 'declare -- missing' -or
+    $plusAttrOut -notmatch 'declare -- ghost' -or $plusAttrOut -notmatch 'declare -n r="ghost"') {
+    throw "declare +attr on missing/nameref failed: $plusAttrOut"
+}
+& $shell -c 'export -n ghost_export' 2>$null
+if ($LASTEXITCODE -ne 0) { throw 'export -n missing name failed' }
+& $shell -c 'declare -p ghost_export' 2>$null
+if ($LASTEXITCODE -eq 0) { throw 'export -n created a missing variable' }
+$funcAttrOut = (& $shell -c 'g() { echo G; }; export -f g; declare +fx g; declare -F; declare -F g; declare -pF g; declare -f +x g; declare -F; declare -F g' 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 0 -or $funcAttrOut -notmatch '(?s)declare -fx g\s+g\s+declare -fx g\s+declare -f g\s+g') {
+    throw "declare +fx / -f +x / -F formatting mismatch: $funcAttrOut"
+}
 
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue

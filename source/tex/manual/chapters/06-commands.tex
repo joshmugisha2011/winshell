@@ -367,4 +367,12 @@ nameref（\code{declare -n r=目标}）支持引用链最多 32 层、数组下�
 
 验证方面：新增 \file{scripts/verify.ps1} 回归块，覆盖 \code{export -f} 列表、\code{declare -F} 导出标记、\code{declare -fx} 设置、\code{export -nf}/\code{declare +x -f} 清除、缺失函数报错、导出函数对子 WinShell 的传播、环境中的 \code{BASH\_FUNC\_imported\_probe\%\%} 自动导入以及 \code{env}/\code{printenv} 展示；另用 Git Bash 5.3.15 实测双向互操作：Bash \code{export -f} 的含引号、局部变量、条件与 \code{return} 的复杂函数可被 WinShell 导入并返回相同状态码，WinShell 导出的函数也可被 Git Bash 子进程直接调用。包含导出、导入、列表、清除、\code{env} 与 \code{printenv} 的工作负载在 \code{WS\_MEMCHECK=2} 与 \code{WS\_ARC=1} 下输出 \code{heap: 0 live blocks, 0 bytes, 0 bad frees, mode 2} 与 \code{arc: 0 live, 572 new, 572 freed, 0 bad, 0 cyclic}；\code{scripts/verify.ps1 -NoBuild} 全部通过（\code{man --verify} 160 条、\code{winshelld --selftest} 6/6）。版本统一升为 1.3.8 / 1.3.8.0，安装包与说明书重建并核对体积与摘要。
 
+\subsubsection{第三十七轮：显式负下标越界与 declare +属性/+nt/+fx 边界对齐（1.3.9）}
+
+这一轮清理 `declare` 剩余的显式已知边界。负下标方面，\file{expand.c} 在解析出负下标并折算到实际索引后，若结果仍小于 0 会按 bash 打印 \code{bad array subscript}：\code{\$\{a[-N]\}} 读取报错后按未设置处理，\code{\$\{a[-N]:-默认\}} 仍返回默认值；\code{\$\{\#a[-N]\}} 报错并令命令以 1 退出；\code{\$\{a[-N]:=v\}} 与复合字面量 \code{a=([-N]=v)} 均报错返回 1；普通赋值（含动态下标 \code{a[\$i]=z}、\code{a[\$i]+=z}）在 \file{exec.c} 中不再静默 \code{continue} 吞掉展开失败，而是令命令返回 1 并在非交互脚本中终止（与 bash 一致），避免“赋值失败却返回 0 并继续执行”。
+
+\code{declare +属性} 方面，\file{vars.c} 的 \code{var\_clear\_attrs()} 在名字不存在或 nameref 指向不存在的目标时创建未设置的普通变量，使 \code{declare +nt missing; declare -p missing} 得到 \code{declare -- missing}，\code{declare +n r} 对 nameref 自身解除引用而不创建目标，\code{declare -n r=ghost; declare +x r} 创建未设置的 \code{ghost}；\code{export -n} 保持“不创建变量”的 bash 语义。函数属性解析在 \file{builtins.c} 中接受 \code{+f} 为空操作：\code{declare +fx} / \code{+xf} / \code{+f} 与 bash 一致不改变函数导出，只有 \code{declare -f +x} 或 \code{declare +x -f} 清除导出；\code{declare -F 名字} 只打印名字，\code{declare -pF 名字} 打印 \code{declare -f/-fx} 行。
+
+验证方面：新增 1.3.9 回归块，覆盖越界负下标赋值/读取/尾部默认值/\code{:=} 返回码与错误文本、\code{\$\{\#a[-N]\}} 非零退出、动态下标赋值、\code{declare +nt/+x} 缺失变量创建、nameref 目标创建、\code{export -n} 不创建变量、\code{+fx} 不改变函数导出与 \code{-F}/\code{-pF} 输出格式；12 组对 Git Bash 5.3.15 的差分用例退出码与语义一致（仅错误前缀为 \code{winshell:} 而非 bash 脚本路径）。\code{scripts/verify.ps1 -NoBuild} 全部通过（\code{man --verify} 160 条、\code{winshelld --selftest} 6/6）。版本统一升为 1.3.9 / 1.3.9.0，安装包与说明书重建并核对体积与摘要。
+
 % ================================================================ 第 7 章

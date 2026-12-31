@@ -1209,7 +1209,8 @@ static int declare_functions(shell *sh, int argc, char **argv, int argi,
             continue;
         }
         if (names_only) {
-            outf("declare -%s %s\n", f->exported ? "fx" : "f", argv[argi]);
+            if (p_mode) outf("declare -%s %s\n", f->exported ? "fx" : "f", argv[argi]);
+            else outf("%s\n", argv[argi]);
         } else {
             char *src = func_source(f);
             outf("%s\n", src);
@@ -1241,6 +1242,11 @@ static int declare_common(shell *sh, int argc, char **argv, int mode, const char
                 if (mode == DECL_READONLY) {
                     errf("%s: +%c: invalid option\n", cmd, c);
                     return 2;
+                }
+                if (c == 'f') {
+                    /* bash 中 +f 是合法的空操作：+fx/+xf 不会操作函数属性，
+                       只有正向 -f 配合 +x 才清除函数导出。 */
+                    continue;
                 }
                 if (c == 'n') clear_attrs |= VAR_F_NAMEREF;
                 else if (c == 'x') clear_attrs |= VAR_F_EXPORTED;
@@ -1322,7 +1328,7 @@ static int declare_common(shell *sh, int argc, char **argv, int mode, const char
                 errf("%s: invalid option combination\n", cmd);
                 return 2;
             }
-            return declare_functions(sh, argc, argv, argi, 1, 0, cmd);
+            return declare_functions(sh, argc, argv, argi, 1, p_mode, cmd);
         }
         /* `declare -fx` / `declare -x -f` 设置导出属性；`declare +x -f` 清除。 */
         if (attrs & VAR_F_EXPORTED || clear_attrs & VAR_F_EXPORTED) {

@@ -569,7 +569,8 @@ static char *arr_keys_joined(shell *sh, const char *arr) {
     return sb_steal(&b);
 }
 
-static char *arr_get_value(shell *sh, const char *arr, const char *sub) {
+static char *arr_get_value_ex(shell *sh, const char *arr, const char *sub, int *bad) {
+    if (bad) *bad = 0;
     char rb[VAR_NAME_MAX];
     arr = arr_base_name(sh, arr, rb, sizeof rb);
     int kind = var_array_kind(&sh->vars, arr);
@@ -628,13 +629,25 @@ static char *arr_get_value(shell *sh, const char *arr, const char *sub) {
             if (arr_key_index(astr_cstr(sh->vars.items[i]->name), arr, &k) && k > max) max = k;
         }
         idx = (long long)max + 1 + idx;
-        if (idx < 0) return NULL;
+        if (idx < 0) {
+            errf("winshell: %s: bad array subscript\n", arr);
+            if (bad) *bad = 1;
+            return NULL;
+        }
     }
-    if (idx > INT_MAX) return NULL;
+    if (idx > INT_MAX) {
+        errf("winshell: %s: bad array subscript\n", arr);
+        if (bad) *bad = 1;
+        return NULL;
+    }
     char key[192];
     snprintf(key, sizeof key, "%s[%lld]", arr, idx);
     const char *v = var_get(&sh->vars, key);
     return v ? xstrdup(v) : NULL;
+}
+
+static char *arr_get_value(shell *sh, const char *arr, const char *sub) {
+    return arr_get_value_ex(sh, arr, sub, NULL);
 }
 
 static int arr_max_index(shell *sh, const char *arr) {
@@ -703,7 +716,15 @@ static char *param_brace(shell *sh, const char *inner) {
                 if (close == q + 2 && (q[1] == '@' || q[1] == '*'))
                     return num_str((long)arr_count(sh, name));
                 char *sub = xstrndup(q + 1, (size_t)(close - q - 1));
-                char *av = arr_get_value(sh, name, sub);
+                int sub_bad = 0;
+                char *av = arr_get_value_ex(sh, name, sub, &sub_bad);
+                if (sub_bad) {
+                    sh->last_status = 1;
+                    if (!sh->interactive) {
+                        sh->exit_requested = 1;
+                        sh->exit_code = 1;
+                    }
+                }
                 xfree(sub);
                 long n = av ? (long)u8_count(av, strlen(av)) : 0;
                 if (av) xfree(av);
@@ -782,6 +803,7 @@ static char *param_brace(shell *sh, const char *inner) {
     char *val;
     int unset;
     char *arr_assign_key = NULL;
+    char *assign_bad_sub = NULL;
     if (*q == '[') {
         const char *close = find_subscript_close(q);
         if (!close) return xstrdup("");
@@ -801,6 +823,9 @@ static char *param_brace(shell *sh, const char *inner) {
                 if (arr_eval_subscript(sh, sub, &idx)) {
                     if (idx < 0) idx = (long long)arr_max_index(sh, name) + 1 + idx;
                     if (idx >= 0 && idx <= INT_MAX) arr_assign_key = make_array_key(name, idx);
+                    else assign_bad_sub = xstrdup(sub);
+                } else {
+                    assign_bad_sub = xstrdup(sub);
                 }
             }
         }
@@ -842,6 +867,16 @@ static char *param_brace(shell *sh, const char *inner) {
         break;
     case '=':
         if (is_unset_or_null || (!colon && unset)) {
+            if (assign_bad_sub) {
+                errf("winshell: %s[%s]: bad array subscript\n", name, assign_bad_sub);
+                sh->last_status = 1;
+                if (!sh->interactive) {
+                    sh->exit_requested = 1;
+                    sh->exit_code = 1;
+                }
+                result = xstrdup("");
+                break;
+            }
             result = expand_raw(sh, op + 1);
             const char *target = arr_assign_key ? arr_assign_key : name;
             if (arr_assign_key || (!pos && valid_name(name))) {
@@ -955,6 +990,7 @@ static char *param_brace(shell *sh, const char *inner) {
     }
     if (val) xfree(val);
     if (arr_assign_key) xfree(arr_assign_key);
+    if (assign_bad_sub) xfree(assign_bad_sub);
     return result ? result : xstrdup("");
 }
 
@@ -1392,10 +1428,17 @@ int expand_assign_ex(shell *sh, word *w, char **name, char **value, int *append,
         if (idx < 0) {
             idx = (long long)arr_max_index(sh, base) + 1 + idx;
             if (idx < 0) {
+                errf("winshell: %s[%s]: bad array subscript\n", base, subtxt ? subtxt : "");
                 xfree(subtxt);
                 xfree(base);
                 return -1;
             }
+        }
+        if (idx > INT_MAX) {
+            errf("winshell: %s[%s]: bad array subscript\n", base, subtxt ? subtxt : "");
+            xfree(subtxt);
+            xfree(base);
+            return -1;
         }
         xfree(subtxt);
         word *vf = word_tail_from(w, cs, co + (app ? 3 : 2));
@@ -1430,7 +1473,7 @@ int expand_assign_ex(shell *sh, word *w, char **name, char **value, int *append,
                 } else {
                     long long idx = 0;
                     if (!kt || arith_eval(sh, kt, &idx) != 0 || idx < 0 || idx > INT_MAX) {
-                        errf("winshell: %s: bad array subscript\n", kt ? kt : "");
+                        errf("winshell: %s[%s]: bad array subscript\n", base, kt ? kt : "");
                         xfree(kt);
                         xfree(base);
                         return -1;
@@ -1485,11 +1528,19 @@ int expand_assign_ex(shell *sh, word *w, char **name, char **value, int *append,
             if (idx < 0) {
                 idx = (long long)arr_max_index(sh, base) + 1 + idx;
                 if (idx < 0) {
+                    errf("winshell: %s[%s]: bad array subscript\n", base, sub);
                     xfree(base);
                     xfree(sub);
                     xfree(val);
                     return -1;
                 }
+            }
+            if (idx > INT_MAX) {
+                errf("winshell: %s[%s]: bad array subscript\n", base, sub);
+                xfree(base);
+                xfree(sub);
+                xfree(val);
+                return -1;
             }
             key = make_array_key(base, idx);
             xfree(base);
