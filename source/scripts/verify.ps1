@@ -623,7 +623,79 @@ try {
 } finally {
     Remove-Item -LiteralPath $sp -Recurse -Force -ErrorAction SilentlyContinue
 }
-if ($Proof) {
+Write-Host '[verify] join streaming and GNU semantics fixes (1.3.19)' -ForegroundColor Cyan
+$jp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_j_$PID")
+[IO.Directory]::CreateDirectory($jp) | Out-Null
+$j1 = [IO.Path]::Combine($jp, 'j1.txt'); $j2 = [IO.Path]::Combine($jp, 'j2.txt')
+$je1 = [IO.Path]::Combine($jp, 'je1.txt'); $je2 = [IO.Path]::Combine($jp, 'je2.txt')
+$jh1 = [IO.Path]::Combine($jp, 'jh1.txt'); $jh2 = [IO.Path]::Combine($jp, 'jh2.txt')
+$ju = [IO.Path]::Combine($jp, 'ju.txt'); $js = [IO.Path]::Combine($jp, 'js.txt')
+$jn1 = [IO.Path]::Combine($jp, 'jn1.bin'); $jn2 = [IO.Path]::Combine($jp, 'jn2.bin')
+$jscript = [IO.Path]::Combine($jp, 'run.sh'); $jout = [IO.Path]::Combine($jp, 'out.txt')
+try {
+    $u8 = New-Object Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($j1, "a 1`nb 2`nd 4`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($j2, "a A`nb B`ne E`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($je1, "a:1::x`nb:2:y:`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($je2, "a:A:1`nb:B:`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($jh1, "id name`n1 alice`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($jh2, "id city`n1 paris`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($ju, "b 1`na 2`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($js, "a 3`nb 4`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($jn1, "a`0x`n", $u8) | Out-Null
+    [IO.File]::WriteAllText($jn2, "a`0A`n", $u8) | Out-Null
+    $jl = @(
+        'join "@J1@" "@J2@"',
+        "echo '---'",
+        'join -a1 -a2 -t: -e MISSING "@JE1@" "@JE2@"',
+        "echo '---'",
+        'join -t: -o 0,1.2,2.2,2.3 -e NA "@JE1@" "@JE2@"',
+        "echo '---'",
+        'join --header "@JH1@" "@JH2@"',
+        "echo '---'",
+        'join -v 1 "@J1@" "@J2@"',
+        "echo '---'",
+        "join -t '\0' `"@JN1@`" `"@JN2@`" | od -An -tx1 | tr -d ' \n'",
+        'echo ""',
+        "echo '---'",
+        'join --ignore-case "@J1@" "@J2@"'
+    )
+    $jc = $jl -join "`n"
+    $jc = $jc.Replace('@J1@', ($j1 -replace '\\', '/')).Replace('@J2@', ($j2 -replace '\\', '/')).Replace('@JE1@', ($je1 -replace '\\', '/')).Replace('@JE2@', ($je2 -replace '\\', '/')).Replace('@JH1@', ($jh1 -replace '\\', '/')).Replace('@JH2@', ($jh2 -replace '\\', '/')).Replace('@JN1@', ($jn1 -replace '\\', '/')).Replace('@JN2@', ($jn2 -replace '\\', '/'))
+    [IO.File]::WriteAllText($jscript, $jc, $u8) | Out-Null
+    $joutText = (& $shell $jscript 2>&1 | Out-String).TrimEnd()
+    $jexp = @(
+        'a 1 A', 'b 2 B',
+        '---', 'a:1:MISSING:x:A:1', 'b:2:y:MISSING:B:MISSING',
+        '---', 'a:1:A:1', 'b:2:B:NA',
+        '---', 'id name city', '1 alice paris',
+        '---', 'd 4',
+        '---', '61007800410a',
+        '---', 'a 1 A', 'b 2 B'
+    ) -join "`n"
+    if (($joutText -replace "`r`n", "`n") -ne $jexp) {
+        throw "join regression failed: output=$joutText"
+    }
+    $jo1 = & $shell -c "join `"$ju`" `"$js`"" 2>$null
+    if ($LASTEXITCODE -ne 1 -or (($jo1 -join "`n") -replace "`r", '') -ne 'b 1 4') {
+        throw "join default lazy order check failed: exit=$LASTEXITCODE output=$jo1"
+    }
+    $jo2 = & $shell -c "join --check-order `"$ju`" `"$js`"" 2>$null
+    if ($LASTEXITCODE -ne 1 -or ($jo2 -join '').Length -ne 0) {
+        throw "join --check-order abort failed: exit=$LASTEXITCODE output=$jo2"
+    }
+    $jo3 = & $shell -c "join --nocheck-order `"$ju`" `"$js`"" 2>$null
+    if ($LASTEXITCODE -ne 0 -or (($jo3 -join "`n") -replace "`r", '') -ne 'b 1 4') {
+        throw "join --nocheck-order failed: exit=$LASTEXITCODE output=$jo3"
+    }
+    foreach ($jbad in @('join -t :: "@J1@" "@J2@"', 'join "@J1@"', 'join "@J1@" "@J2@" extra', 'join - -')) {
+        $jcmd = $jbad.Replace('@J1@', $j1).Replace('@J2@', $j2)
+        $null = & $shell -c $jcmd 2>$null
+        if ($LASTEXITCODE -ne 1) { throw "join strict option check failed for [$jbad]: exit=$LASTEXITCODE" }
+    }
+} finally {
+    Remove-Item -LiteralPath $jp -Recurse -Force -ErrorAction SilentlyContinue
+}if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }
     Push-Location (Join-Path (Get-Location) 'proof')

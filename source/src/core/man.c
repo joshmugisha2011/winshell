@@ -649,16 +649,20 @@ static const ws_doc g_docs[] = {
  "rm(1)"},
 
 {"join", "按字段连接两个文件",
- "join [-t C] [-1 N] [-2 N] [-a N] [-v N] [-o 列表] [-e 串] [-i] [--check-order|--nocheck-order] [文件1 文件2]",
- "按公共字段把两文件的行配对输出。",
- "  -t  字段分隔符，默认空白\n"
- "  -1/-2  各自的连接字段\n"
+ "join [-t C] [-1 N] [-2 N] [-a N] [-v N] [-o 列表] [-e 串] [-i] [--header] [--check-order|--nocheck-order] 文件1 文件2",
+ "逐行流式归并两个有序文件，按连接字段配对输出；只缓存当前相同键组。",
+ "  -t C  字段分隔符，默认空白；多字符报 multi-character tab 返回 1；\n"
+ "        -t '' 与 -t '\\0' 表示 NUL 分隔符（按字节长度切分，支持含 NUL 的字段）\n"
+ "  -1/-2 N  各自的连接字段（正整数）\n"
  "  -a 1|2  额外打印该文件中未配对的行\n"
  "  -v 1|2  只打印未配对的行\n"
- "  -o 列表  输出字段，如 0,1.2,2.3（0 表示连接字段）；-o auto 等价 GNU 的默认字段编排\n"
- "  -e 串  空缺字段的替代串  -i  忽略大小写\n"
- "  --check-order  校验输入是否有序（发现逆序报错退出 1）；GNU 默认不校验",
- "输入需已排序；同一连接键在两文件中重复出现时按笛卡尔积全部配对（与 GNU 一致）。", "paste(1) comm(1) sort(1)"},
+ "  -o 列表  输出字段，如 0,1.2,2.3（0 表示连接字段）；-o auto 按两侧首条数据行自动编排\n"
+ "  -e 串  空字段或缺失字段的替代串（默认输出与 -o 列表均生效）\n"
+ "  -i / --ignore-case  忽略大小写\n"
+ "  --header  首行作为表头配对输出且不参与排序检查\n"
+ "  --check-order  严格检查输入有序，首次逆序立即中止并返回 1\n"
+ "  --nocheck-order  不检查有序性",
+ "默认惰性有序检查：出现不可配对比较后才启用，发现逆序打印一次警告、继续输出并在末尾报\ninput is not in sorted order 返回 1；全配对的相同无序输入不告警。缺失连接字段按空键处理。\n两侧都写 - 报 both files cannot be standard input；缺操作数、多余操作数与未知选项返回 1；\n同一连接键重复出现时按笛卡尔积全部配对。", "paste(1) comm(1) sort(1)"},
 
 {"numfmt", "数值单位换算",
  "numfmt --to=si|iec|iec-i | --from=si|iec|iec-i [--suffix=C] [--grouping]\n"

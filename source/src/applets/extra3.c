@@ -602,14 +602,15 @@ int applet_shred(int argc, char **argv) {
 
 /* ------------------------------------------------------------------ join */
 
-#define JOIN_MAX_OUT 32
+#define JOIN_MAX_OUT 64
 
 typedef struct {
     char sep;
+    int has_sep;
     int f1, f2;
     int a1, a2, v1, v2, icase, header;
-    int check_order; /* --check-order：显式校验输入有序性（GNU 默认不校验） */
-    int auto_out; /* -o auto：按两侧首行字段自动生成输出列表 */
+    int order_mode; /* 0=默认延迟检查 1=--check-order 2=--nocheck-order */
+    int auto_out; /* -o auto：按两侧首条数据行字段自动生成输出列表 */
     const char *empty;
     struct {
         int file, field;
@@ -617,10 +618,24 @@ typedef struct {
     int nout;
 } join_opts;
 
-static void join_fields(const char *line, char sep, strvec *out) {
+static void join_fields_len(const char *line, size_t len, int has_sep, char sep, strvec *out) {
     sv_clear(out);
-    if (sep) {
-        const char *p = line;
+    if (has_sep) {
+        if (sep == '\0') { /* NUL 分隔：按字节长度切分，字段本身不含 NUL */
+            const char *s = line ? line : "";
+            size_t start = 0;
+            for (size_t i = 0; i <= len; i++) {
+                if (i == len || s[i] == '\0') {
+                    char *tmp = (char *)xmalloc(i - start + 1);
+                    memcpy(tmp, s + start, i - start);
+                    tmp[i - start] = 0;
+                    sv_push_own(out, tmp);
+                    start = i + 1;
+                }
+            }
+            return;
+        }
+        const char *p = line ? line : "";
         for (;;) {
             const char *q = strchr(p, sep);
             if (!q) {
@@ -636,7 +651,7 @@ static void join_fields(const char *line, char sep, strvec *out) {
         }
         return;
     }
-    const char *p = line;
+    const char *p = line ? line : "";
     while (*p) {
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) break;
@@ -651,6 +666,14 @@ static void join_fields(const char *line, char sep, strvec *out) {
     }
 }
 
+static void join_fields_o(const char *line, const join_opts *o, strvec *out) {
+    join_fields_len(line, line ? strlen(line) : 0, o->has_sep, o->sep, out);
+}
+
+static void join_fields_line(const char *line, size_t len, const join_opts *o, strvec *out) {
+    join_fields_len(line, len, o->has_sep, o->sep, out);
+}
+
 static char *join_key(strvec *v, int field) {
     if (field < 1 || (size_t)field > v->count) return NULL;
     return v->items[field - 1];
@@ -660,15 +683,18 @@ static int join_cmp(const char *a, const char *b, int icase) {
     return icase ? ws_strcasecmp(a, b) : strcmp(a, b);
 }
 
-static void join_put(strbuf *line, int *first, const char *sep, const char *v) {
-    if (!*first) sb_adds(line, sep);
-    sb_adds(line, v);
+static void join_put(strbuf *line, int *first, const join_opts *o, const char *v) {
+    if (!*first) sb_addc(line, o->has_sep ? o->sep : ' ');
+    sb_adds(line, v ? v : "");
     *first = 0;
 }
 
-static void join_emit(strvec *a, strvec *b, const join_opts *o, int paired) {
-    char sepbuf[2] = {o->sep ? o->sep : ' ', 0};
-    const char *sep = sepbuf;
+static const char *join_alt(const char *v, const join_opts *o) {
+    if (v && *v) return v;
+    return o->empty ? o->empty : "";
+}
+
+static int join_emit(strvec *a, strvec *b, const join_opts *o, int paired) {
     strbuf line;
     sb_init(&line);
     int first = 1;
@@ -681,46 +707,31 @@ static void join_emit(strvec *a, strvec *b, const join_opts *o, int paired) {
             if (o->out[k].field == 0) v = key;
             else if (src && (size_t)(o->out[k].field - 1) < src->count)
                 v = src->items[o->out[k].field - 1];
-            if (!v || !*v) v = o->empty ? o->empty : "";
-            join_put(&line, &first, sep, v);
+            v = join_alt(v, o);
+            join_put(&line, &first, o, v);
         }
     } else {
-        join_put(&line, &first, sep, key);
+        join_put(&line, &first, o, key);
         for (size_t k = 0; a && k < a->count; k++) {
             if ((int)k == o->f1 - 1) continue;
-            join_put(&line, &first, sep, a->items[k]);
+            join_put(&line, &first, o, join_alt(a->items[k], o));
         }
-        /* 未配对行（-a/-v）要输出该文件里除连接字段外的剩余字段；
-           GNU join 不会因为缺少另一侧就只打印连接键。 */
         for (size_t k = 0; b && k < b->count; k++) {
             if ((int)k == o->f2 - 1) continue;
-            join_put(&line, &first, sep, b->items[k]);
+            join_put(&line, &first, o, join_alt(b->items[k], o));
         }
     }
     (void)paired;
-    outf("%s\n", sb_cstr(&line));
+    sb_addc(&line, '\n');
+    io_write(ws_io, 0, line.data ? line.data : "", line.len);
+    io_flush(ws_io);
+    int rc = ws_pipe_broken() ? -1 : 0;
     sb_free(&line);
-}
-
-/* split a text blob into lines, dropping the trailing empty piece */
-static void join_split_lines(const char *blob, strvec *out) {
-    sv_clear(out);
-    const char *p = blob;
-    while (*p) {
-        const char *q = strchr(p, '\n');
-        size_t n = q ? (size_t)(q - p) : strlen(p);
-        if (n && p[n - 1] == '\r') n--;
-        char *tmp = (char *)xmalloc(n + 1);
-        memcpy(tmp, p, n);
-        tmp[n] = 0;
-        sv_push_own(out, tmp);
-        if (!q) break;
-        p = q + 1;
-    }
+    return rc;
 }
 
 static int join_parse_out(const char *spec, join_opts *o) {
-    char buf[512];
+    char buf[1024];
     if (strlen(spec) >= sizeof buf) return -1;
     strcpy(buf, spec);
     char *p = buf;
@@ -754,6 +765,21 @@ static const char *join_optarg(char **argv, int argc, int *i, const char *p) {
     return NULL;
 }
 
+static int join_set_sep(join_opts *o, const char *arg) {
+    if (strcmp(arg, "\\0") == 0 || arg[0] == '\0') {
+        o->has_sep = 1;
+        o->sep = '\0';
+        return 0;
+    }
+    if (arg[1]) {
+        errf("join: multi-character tab '%s'\n", arg);
+        return -1;
+    }
+    o->has_sep = 1;
+    o->sep = arg[0];
+    return 0;
+}
+
 static int join_parse(int argc, char **argv, join_opts *o, int *first_operand) {
     int i = 1;
     for (; i < argc; i++) {
@@ -763,17 +789,13 @@ static int join_parse(int argc, char **argv, join_opts *o, int *first_operand) {
             i++;
             break;
         }
-        if (strcmp(a, "--header") == 0) {
-            o->header = 1;
-            continue;
-        }
-        if (strcmp(a, "--check-order") == 0) {
-            o->check_order = 1;
-            continue;
-        }
-        if (strcmp(a, "--nocheck-order") == 0) {
-            o->check_order = 0;
-            continue;
+        if (a[0] == '-' && a[1] == '-') {
+            if (strcmp(a, "--header") == 0) { o->header = 1; continue; }
+            if (strcmp(a, "--ignore-case") == 0) { o->icase = 1; continue; }
+            if (strcmp(a, "--check-order") == 0) { o->order_mode = 1; continue; }
+            if (strcmp(a, "--nocheck-order") == 0) { o->order_mode = 2; continue; }
+            errf("join: unrecognized option '%s'\n", a);
+            return 1;
         }
         for (const char *p = a + 1; *p; p++) {
             const char *arg = NULL;
@@ -784,7 +806,7 @@ static int join_parse(int argc, char **argv, join_opts *o, int *first_operand) {
                     errf("join: option requires an argument -- 't'\n");
                     return 1;
                 }
-                o->sep = arg[0];
+                if (join_set_sep(o, arg) < 0) return 1;
                 p += strlen(p) - 1;
                 break;
             case '1':
@@ -795,13 +817,14 @@ static int join_parse(int argc, char **argv, join_opts *o, int *first_operand) {
                     errf("join: option requires an argument -- '%c'\n", which);
                     return 1;
                 }
-                int val = atoi(arg);
-                if (val < 1) {
-                    errf("join: invalid field number\n");
+                char *endp = NULL;
+                long val = strtol(arg, &endp, 10);
+                if (!*arg || !endp || *endp || val < 1 || val > 1000000L) {
+                    errf("join: invalid field number: '%s'\n", arg);
                     return 1;
                 }
-                if (which == '1') o->f1 = val;
-                else o->f2 = val;
+                if (which == '1') o->f1 = (int)val;
+                else o->f2 = (int)val;
                 p += strlen(p) - 1;
                 break;
             }
@@ -861,32 +884,26 @@ static int join_parse(int argc, char **argv, join_opts *o, int *first_operand) {
     return 0;
 }
 
-/* -o auto：按两个文件第一条数据行的字段数生成默认输出列表
- * （连接键 + 文件1其余字段 + 文件2其余字段），未配对行缺的字段补空。 */
-static void join_setup_auto(join_opts *o, strvec *lines, size_t start) {
+static void join_setup_auto_lines(join_opts *o, const char *line1, size_t len1,
+                                  const char *line2, size_t len2) {
     strvec f1, f2;
     sv_init(&f1);
     sv_init(&f2);
-    size_t n1 = 0, n2 = 0;
-    char sep = o->sep ? o->sep : ' ';
-    if (start < lines[0].count) {
-        join_fields(lines[0].items[start], sep, &f1);
-        n1 = f1.count;
-    }
-    if (start < lines[1].count) {
-        join_fields(lines[1].items[start], sep, &f2);
-        n2 = f2.count;
-    }
+    if (line1) join_fields_line(line1, len1, o, &f1);
+    if (line2) join_fields_line(line2, len2, o, &f2);
     o->nout = 0;
-    if (o->nout < JOIN_MAX_OUT)
-        o->out[o->nout].file = 1, o->out[o->nout].field = 0, o->nout++; /* 连接键 */
-    for (size_t k = 0; k < n1 && o->nout < JOIN_MAX_OUT; k++) {
+    if (o->nout < JOIN_MAX_OUT) {
+        o->out[o->nout].file = 1;
+        o->out[o->nout].field = 0;
+        o->nout++;
+    }
+    for (size_t k = 0; k < f1.count && o->nout < JOIN_MAX_OUT; k++) {
         if ((int)k == o->f1 - 1) continue;
         o->out[o->nout].file = 1;
         o->out[o->nout].field = (int)k + 1;
         o->nout++;
     }
-    for (size_t k = 0; k < n2 && o->nout < JOIN_MAX_OUT; k++) {
+    for (size_t k = 0; k < f2.count && o->nout < JOIN_MAX_OUT; k++) {
         if ((int)k == o->f2 - 1) continue;
         o->out[o->nout].file = 2;
         o->out[o->nout].field = (int)k + 1;
@@ -896,33 +913,111 @@ static void join_setup_auto(join_opts *o, strvec *lines, size_t start) {
     sv_free(&f2);
 }
 
-/* GNU join 边合并边校验有序性：发现某一行比前一行小就打印
-   "文件:行: is not sorted: 行" 加 "input is not in sorted order" 并退 1。 */
-static int join_check_line(const char *line, const join_opts *o, int field, char **prev_key,
-                           const char *fname, size_t lineno) {
-    strvec f;
-    sv_init(&f);
-    join_fields(line, o->sep ? o->sep : ' ', &f);
-    const char *key = join_key(&f, field);
-    int ok = 1;
-    if (key) {
-        if (*prev_key && join_cmp(*prev_key, key, o->icase) > 0) {
-            errf("join: %s:%lu: is not sorted: %s\n", fname, (unsigned long)lineno, line);
-            errf("join: input is not in sorted order\n");
-            ok = 0;
-        } else {
-            xfree(*prev_key);
-            *prev_key = xstrdup(key);
-        }
+typedef struct {
+    const char *path;
+    HANDLE h;
+    int is_stdin;
+    text_reader r;
+    strbuf line;
+    int has_line;
+    int eof;
+    size_t lineno;
+    int have_prev;
+    int warned;
+    strbuf prev_key;
+} join_stream;
+
+static int join_stream_open(join_stream *s, const char *path) {
+    memset(s, 0, sizeof(*s));
+    s->path = path;
+    sb_init(&s->line);
+    sb_init(&s->prev_key);
+    if (strcmp(path, "-") == 0) {
+        s->h = ws_io->in;
+        s->is_stdin = 1;
+    } else if (fs_open_read(path, &s->h) < 0) {
+        errf("join: %s: %s\n", path, ws_strerror());
+        sb_free(&s->line);
+        sb_free(&s->prev_key);
+        return -1;
     }
-    sv_free(&f);
-    return ok;
+    text_reader_init(&s->r, s->h);
+    return 0;
 }
 
-/* join — 按连接字段合并两个有序文件。
- * 用法：join [-1 N] [-2 N] 文件1 文件2
- * 要点：输入必须有序。
- */
+static void join_stream_free(join_stream *s) {
+    if (s->h && !s->is_stdin) fs_close(s->h);
+    sb_free(&s->line);
+    sb_free(&s->prev_key);
+}
+
+/* 读入下一行到 line；record_order 为真时解析连接键并（按 active 控制）检查逆序。
+   返回 1 成功、0 EOF、-1 读错、-2 --check-order 发现逆序立即中止。 */
+static int join_stream_read(join_stream *s, const join_opts *o, int field,
+                            int active, int abort_disorder, int record_order, int *order_bad) {
+    if (s->has_line) return 1;
+    if (s->eof) return 0;
+    int rc = text_reader_line(&s->r, &s->line, NULL);
+    if (rc < 0) {
+        errf("join: %s: %s\n", s->path, ws_strerror());
+        s->eof = 1;
+        return -1;
+    }
+    if (rc == 0) {
+        s->eof = 1;
+        return 0;
+    }
+    s->lineno++;
+    s->has_line = 1;
+    if (record_order) {
+        strvec f;
+        sv_init(&f);
+        join_fields_line(s->line.data ? s->line.data : "", s->line.len, o, &f);
+        const char *key = join_key(&f, field);
+        if (!key) key = "";
+        if (active && s->have_prev &&
+            join_cmp(s->prev_key.data ? s->prev_key.data : "", key, o->icase) > 0) {
+            errf("join: %s:%lu: is not sorted: %s\n", s->path,
+                 (unsigned long)s->lineno, s->line.data ? s->line.data : "");
+            if (abort_disorder) {
+                sv_free(&f);
+                return -2;
+            }
+            if (order_bad) *order_bad = 1;
+        }
+        s->have_prev = 1;
+        sb_reset(&s->prev_key);
+        sb_adds(&s->prev_key, key);
+        sv_free(&f);
+    }
+    return 1;
+}
+
+typedef struct {
+    strvec *items;
+    size_t count, cap;
+} join_group;
+
+static void jg_init(join_group *g) { memset(g, 0, sizeof(*g)); }
+
+static void jg_push(join_group *g, const char *line, size_t len, const join_opts *o) {
+    if (g->count == g->cap) {
+        g->cap = g->cap ? g->cap * 2 : 8;
+        g->items = (strvec *)xrealloc(g->items, g->cap * sizeof(strvec));
+    }
+    sv_init(&g->items[g->count]);
+    join_fields_line(line, len, o, &g->items[g->count]);
+    g->count++;
+}
+
+static void jg_free(join_group *g) {
+    for (size_t k = 0; k < g->count; k++) sv_free(&g->items[k]);
+    xfree(g->items);
+    g->items = NULL;
+    g->count = g->cap = 0;
+}
+
+/* join — 按连接字段合并两个有序文件。逐行流式读取，只缓存当前相同键组。 */
 int applet_join(int argc, char **argv) {
     join_opts o;
     memset(&o, 0, sizeof o);
@@ -935,151 +1030,196 @@ int applet_join(int argc, char **argv) {
         errf("join: missing operand\n");
         return 1;
     }
-    char *blobs[2] = {NULL, NULL};
-    for (int k = 0; k < 2; k++) {
-        HANDLE h;
-        if (fs_open_read(argv[i + k], &h) < 0) {
-            errf("join: %s: %s\n", argv[i + k], ws_strerror());
-            xfree(blobs[0]);
-            return 1;
-        }
-        blobs[k] = fs_read_all_str(h);
-        if (h != ws_io->in) fs_close(h);
-        if (!blobs[k]) {
-            errf("join: cannot read input\n");
-            xfree(blobs[0]);
-            return 1;
-        }
+    if (argc - i > 2) {
+        errf("join: extra operand '%s'\n", argv[i + 2]);
+        return 1;
     }
-    strvec lines[2];
-    sv_init(&lines[0]);
-    sv_init(&lines[1]);
-    join_split_lines(blobs[0], &lines[0]);
-    join_split_lines(blobs[1], &lines[1]);
-    xfree(blobs[0]);
-    xfree(blobs[1]);
-    size_t start = o.header ? 1 : 0;
-    if (o.auto_out) join_setup_auto(&o, lines, start);
-    if (o.header) {
-        if (lines[0].count && lines[1].count) {
-            strvec h1, h2;
-            sv_init(&h1);
-            sv_init(&h2);
-            join_fields(lines[0].items[0], o.sep ? o.sep : ' ', &h1);
-            join_fields(lines[1].items[0], o.sep ? o.sep : ' ', &h2);
-            join_emit(&h1, &h2, &o, 1);
-            sv_free(&h1);
-            sv_free(&h2);
-        } else if (lines[0].count || lines[1].count) {
-            int use1 = lines[0].count != 0;
-            strvec h;
-            sv_init(&h);
-            join_fields(use1 ? lines[0].items[0] : lines[1].items[0], o.sep ? o.sep : ' ', &h);
-            join_emit(use1 ? &h : NULL, use1 ? NULL : &h, &o, 0);
-            sv_free(&h);
-        }
+    if (strcmp(argv[i], "-") == 0 && strcmp(argv[i + 1], "-") == 0) {
+        errf("join: both files cannot be standard input\n");
+        return 1;
     }
-    strvec lf, rf;
+    join_stream A, B;
+    if (join_stream_open(&A, argv[i]) < 0) return 1;
+    if (join_stream_open(&B, argv[i + 1]) < 0) {
+        join_stream_free(&A);
+        return 1;
+    }
+    strvec lf, rf, hfa, hfb, tmpf;
     sv_init(&lf);
     sv_init(&rf);
-    char *prev_key[2] = {NULL, NULL};
-    size_t a = start, b = start;
-    int rc = 0;
-#define JOIN_CHECK(k, idx)                                                                    \
-    (o.check_order &&                                                                          \
-     !join_check_line(lines[k].items[idx], &o, k == 0 ? o.f1 : o.f2, &prev_key[k],             \
-                      argv[i + k], (idx) + 1))
-    while (a < lines[0].count && b < lines[1].count) {
-        if (JOIN_CHECK(0, a) || JOIN_CHECK(1, b)) {
-            rc = 1;
-            goto join_done;
+    sv_init(&hfa);
+    sv_init(&hfb);
+    sv_init(&tmpf);
+    int status = 0, abort_now = 0, diverged = 0, order_bad = 0;
+    int abort_dis = (o.order_mode == 1);
+    int hdr_a = 0, hdr_b = 0;
+    /* 1) 预读表头行（不参与有序检查） */
+    if (o.header) {
+        int ra = join_stream_read(&A, &o, o.f1, 0, 0, 0, &order_bad);
+        if (ra < 0) { status = 1; abort_now = (ra == -2); goto join_done; }
+        int rb = join_stream_read(&B, &o, o.f2, 0, 0, 0, &order_bad);
+        if (rb < 0) { status = 1; abort_now = (rb == -2); goto join_done; }
+        if (A.has_line) {
+            join_fields_line(A.line.data ? A.line.data : "", A.line.len, &o, &hfa);
+            hdr_a = 1;
+            A.has_line = 0;
         }
-        join_fields(lines[0].items[a], o.sep ? o.sep : ' ', &lf);
-        join_fields(lines[1].items[b], o.sep ? o.sep : ' ', &rf);
-        const char *ka = join_key(&lf, o.f1);
-        const char *kb = join_key(&rf, o.f2);
-        if (!ka || !kb) break;
-        int cmp = join_cmp(ka, kb, o.icase);
-        if (cmp == 0) {
-            /* 同键连续行做笛卡尔积：GNU join 对重复键输出所有组合 */
-            char *kac = xstrdup(ka), *kbc = xstrdup(kb);
-            size_t ae = a + 1, be = b + 1;
-            while (ae < lines[0].count) {
-                if (JOIN_CHECK(0, ae)) {
-                    xfree(kac);
-                    xfree(kbc);
-                    rc = 1;
+        if (B.has_line) {
+            join_fields_line(B.line.data ? B.line.data : "", B.line.len, &o, &hfb);
+            hdr_b = 1;
+            B.has_line = 0;
+        }
+    }
+    /* 2) 预读首条数据行（供 -o auto 推断字段数；有序检查从这里开始） */
+    int init_active = abort_dis ? 1 : 0;
+    int ra = join_stream_read(&A, &o, o.f1, init_active, abort_dis, 1, &order_bad);
+    if (ra < 0) { status = 1; abort_now = (ra == -2); goto join_done; }
+    int rb = join_stream_read(&B, &o, o.f2, init_active, abort_dis, 1, &order_bad);
+    if (rb < 0) { status = 1; abort_now = (rb == -2); goto join_done; }
+    if (o.auto_out) {
+        join_setup_auto_lines(&o,
+                              A.has_line ? (A.line.data ? A.line.data : "") : NULL,
+                              A.has_line ? A.line.len : 0,
+                              B.has_line ? (B.line.data ? B.line.data : "") : NULL,
+                              B.has_line ? B.line.len : 0);
+    }
+    /* 3) 输出表头（此时 auto 输出列表已就绪，与旧行为一致） */
+    if (o.header) {
+        if (hdr_a && hdr_b) {
+            if (join_emit(&hfa, &hfb, &o, 1) < 0) status = 141;
+        } else if (hdr_a) {
+            if (join_emit(&hfa, NULL, &o, 0) < 0) status = 141;
+        } else if (hdr_b) {
+            if (join_emit(NULL, &hfb, &o, 0) < 0) status = 141;
+        }
+        if (status != 0) goto join_done;
+    }
+    /* 4) 归并主循环 */
+    while (A.has_line || B.has_line) {
+        int cmp;
+        int have_lf = 0, have_rf = 0;
+        if (A.has_line && B.has_line) {
+            join_fields_line(A.line.data ? A.line.data : "", A.line.len, &o, &lf);
+            join_fields_line(B.line.data ? B.line.data : "", B.line.len, &o, &rf);
+            have_lf = have_rf = 1;
+            const char *ka = join_key(&lf, o.f1);
+            const char *kb = join_key(&rf, o.f2);
+            if (!ka) ka = "";
+            if (!kb) kb = "";
+            cmp = join_cmp(ka, kb, o.icase);
+        } else if (A.has_line) {
+            cmp = -1;
+        } else {
+            cmp = 1;
+        }
+        if (cmp != 0) diverged = 1;
+        int active_now = (o.order_mode == 1) || (o.order_mode == 0 && diverged);
+        if (cmp < 0) {
+            if (!have_lf) { join_fields_line(A.line.data ? A.line.data : "", A.line.len, &o, &lf); have_lf = 1; }
+            if (o.a1 || o.v1) {
+                if (join_emit(&lf, NULL, &o, 0) < 0) { status = 141; goto join_done; }
+            }
+            A.has_line = 0;
+            int r = join_stream_read(&A, &o, o.f1, active_now, abort_dis, 1, &order_bad);
+            if (r < 0) { status = 1; abort_now = (r == -2); goto join_done; }
+        } else if (cmp > 0) {
+            if (!have_rf) { join_fields_line(B.line.data ? B.line.data : "", B.line.len, &o, &rf); have_rf = 1; }
+            if (o.a2 || o.v2) {
+                if (join_emit(NULL, &rf, &o, 0) < 0) { status = 141; goto join_done; }
+            }
+            B.has_line = 0;
+            int r = join_stream_read(&B, &o, o.f2, active_now, abort_dis, 1, &order_bad);
+            if (r < 0) { status = 1; abort_now = (r == -2); goto join_done; }
+        } else {
+            const char *ka = join_key(&lf, o.f1);
+            const char *kb = join_key(&rf, o.f2);
+            if (!ka) ka = "";
+            if (!kb) kb = "";
+            char *keya_copy = xstrdup(ka);
+            char *keyb_copy = xstrdup(kb);
+            join_group ga, gb;
+            jg_init(&ga);
+            jg_init(&gb);
+            jg_push(&ga, A.line.data ? A.line.data : "", A.line.len, &o);
+            A.has_line = 0;
+            for (;;) {
+                int r = join_stream_read(&A, &o, o.f1, active_now, abort_dis, 1, &order_bad);
+                if (r < 0) {
+                    status = 1;
+                    abort_now = (r == -2);
+                    xfree(keya_copy); xfree(keyb_copy);
+                    jg_free(&ga); jg_free(&gb);
                     goto join_done;
                 }
-                join_fields(lines[0].items[ae], o.sep ? o.sep : ' ', &lf);
-                const char *k2 = join_key(&lf, o.f1);
-                if (!k2 || join_cmp(kac, k2, o.icase) != 0) break;
-                ae++;
+                if (r == 0) break;
+                join_fields_line(A.line.data ? A.line.data : "", A.line.len, &o, &tmpf);
+                const char *k2 = join_key(&tmpf, o.f1);
+                if (!k2) k2 = "";
+                int same = (join_cmp(keya_copy, k2, o.icase) == 0);
+                sv_free(&tmpf);
+                if (!same) break; /* 留在 A.line 供下一轮比较 */
+                jg_push(&ga, A.line.data ? A.line.data : "", A.line.len, &o);
+                A.has_line = 0;
             }
-            while (be < lines[1].count) {
-                if (JOIN_CHECK(1, be)) {
-                    xfree(kac);
-                    xfree(kbc);
-                    rc = 1;
+            jg_push(&gb, B.line.data ? B.line.data : "", B.line.len, &o);
+            B.has_line = 0;
+            for (;;) {
+                int r = join_stream_read(&B, &o, o.f2, active_now, abort_dis, 1, &order_bad);
+                if (r < 0) {
+                    status = 1;
+                    abort_now = (r == -2);
+                    xfree(keya_copy); xfree(keyb_copy);
+                    jg_free(&ga); jg_free(&gb);
                     goto join_done;
                 }
-                join_fields(lines[1].items[be], o.sep ? o.sep : ' ', &rf);
-                const char *k2 = join_key(&rf, o.f2);
-                if (!k2 || join_cmp(kbc, k2, o.icase) != 0) break;
-                be++;
+                if (r == 0) break;
+                join_fields_line(B.line.data ? B.line.data : "", B.line.len, &o, &tmpf);
+                const char *k2 = join_key(&tmpf, o.f2);
+                if (!k2) k2 = "";
+                int same = (join_cmp(keyb_copy, k2, o.icase) == 0);
+                sv_free(&tmpf);
+                if (!same) break;
+                jg_push(&gb, B.line.data ? B.line.data : "", B.line.len, &o);
+                B.has_line = 0;
             }
+            xfree(keya_copy);
+            xfree(keyb_copy);
             if (!o.v1 && !o.v2) {
-                for (size_t x = a; x < ae; x++) {
-                    join_fields(lines[0].items[x], o.sep ? o.sep : ' ', &lf);
-                    for (size_t y = b; y < be; y++) {
-                        join_fields(lines[1].items[y], o.sep ? o.sep : ' ', &rf);
-                        join_emit(&lf, &rf, &o, 1);
+                int emit_fail = 0;
+                for (size_t x = 0; x < ga.count && !emit_fail; x++) {
+                    for (size_t y = 0; y < gb.count; y++) {
+                        if (join_emit(&ga.items[x], &gb.items[y], &o, 1) < 0) {
+                            emit_fail = 1;
+                            break;
+                        }
                     }
                 }
+                if (emit_fail) {
+                    jg_free(&ga);
+                    jg_free(&gb);
+                    status = 141;
+                    goto join_done;
+                }
             }
-            xfree(kac);
-            xfree(kbc);
-            a = ae;
-            b = be;
-        } else if (cmp < 0) {
-            if (o.a1 || o.v1) join_emit(&lf, NULL, &o, 0);
-            a++;
-        } else {
-            if (o.a2 || o.v2) join_emit(NULL, &rf, &o, 0);
-            b++;
+            jg_free(&ga);
+            jg_free(&gb);
         }
+        if (ws_cancel_requested()) { status = status ? status : 130; break; }
     }
-    for (; a < lines[0].count; a++) {
-        if (o.check_order && !join_check_line(lines[0].items[a], &o, o.f1, &prev_key[0],
-                                           argv[i], a + 1)) {
-            rc = 1;
-            goto join_done;
-        }
-        if (!(o.a1 || o.v1)) continue;
-        join_fields(lines[0].items[a], o.sep ? o.sep : ' ', &lf);
-        if (join_key(&lf, o.f1)) join_emit(&lf, NULL, &o, 0);
+    if (!abort_now && order_bad && status == 0) {
+        errf("join: input is not in sorted order\n");
+        status = 1;
     }
-    for (; rc == 0 && b < lines[1].count; b++) {
-        if (o.check_order && !join_check_line(lines[1].items[b], &o, o.f2, &prev_key[1],
-                                           argv[i + 1], b + 1)) {
-            rc = 1;
-            goto join_done;
-        }
-        if (!(o.a2 || o.v2)) continue;
-        join_fields(lines[1].items[b], o.sep ? o.sep : ' ', &rf);
-        if (join_key(&rf, o.f2)) join_emit(NULL, &rf, &o, 0);
-    }
-#undef JOIN_CHECK
 join_done:
-    xfree(prev_key[0]);
-    xfree(prev_key[1]);
     sv_free(&lf);
     sv_free(&rf);
-    sv_free(&lines[0]);
-    sv_free(&lines[1]);
-    return rc;
+    sv_free(&hfa);
+    sv_free(&hfb);
+    sv_free(&tmpf);
+    join_stream_free(&A);
+    join_stream_free(&B);
+    return status;
 }
-
 /* tty — 显示终端名。
  * 用法：tty
  * 要点：Windows 上报告控制台设备或 not a tty。
