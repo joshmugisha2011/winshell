@@ -923,24 +923,32 @@ static const ws_doc g_docs[] = {
  "显示宽度按 CJK 双列计算，中英混排不会错位；最后一列不做尾随空格补齐。", "paste(1) fmt(1)"},
 
 {"find", "按条件查找文件",
- "find [路径...] [-name 模式] [-iname 模式] [-path 模式] [-regex 模式] [-type f|d] [-maxdepth N] [-mindepth N] [-depth] [-size [+|-]N] [-mtime [+|-]N] [-empty] [-newer 文件] [-prune] [-print] [-print0] [-printf 格式] [-delete] [-o|-or] [( 表达式 )] [-exec 命令 {} \\;|+]",
+ "find [路径...] [-name 模式] [-iname 模式] [-path 模式] [-regex 模式] [-iregex 模式] [-type f|d|l] [-maxdepth N] [-mindepth N] [-depth] [-size [+|-]N[cwbkMG]] [-mtime [+|-]N] [-empty] [-newer 文件] [-prune] [-print] [-print0] [-printf 格式] [-delete] [-quit] [-o|-or] [( 表达式 )] [-exec 命令 {} \\;|+]",
  "递归遍历目录并按条件过滤，默认打印命中的路径。",
  "  -name -iname  文件名模式，后者忽略大小写\n"
  "  -path  路径模式\n"
- "  -type  f 文件、d 目录\n"
- "  -maxdepth -mindepth  深度限制\n"
- "  -size [+|-]N  字节大小：N 精确、+N 大于、-N 小于  -empty  空文件或空目录\n"
- "  -mtime N  修改时间在 N 天前（+N 更早，-N 更近）\n"
+ "  -regex -iregex  对完整路径做整串正则匹配（不是子串搜索），后者忽略大小写\n"
+ "  -type  f 普通文件、d 目录、l 符号链接/重解析点；其他值报错返回 1\n"
+ "  -maxdepth -mindepth  深度限制（非负整数，非法值报错返回 1）\n"
+ "  -size [+|-]N[单位]  默认 512 字节块，单位 c 字节、w 2 字节、b 512、k 1024、M、G；\n"
+ "              N 精确、+N 大于、-N 小于；实际大小向上取整到单位块后再比较\n"
+ "  -empty  空文件或空目录\n"
+ "  -mtime [+|-]N  修改时间在 N 天前（+N 更早，-N 更近；N 须为数字）\n"
  "  -newer  修改时间晚于参照文件（100ns 精度比较）\n"
  "  -print0  以 NUL 分隔输出\n"
- "  -printf 格式  按 %f %p %s %d %y %h %% 与 \\n \\t \\r \\0 转义输出\n"
- "  -prune  命中目录后不再进入其子树；-depth  后序遍历（先子项后目录）\n"
- "  -regex  对完整路径做整串正则匹配（不是子串搜索）\n"
- "  -delete  删除命中项（隐含后序，默认不打印），连命令行给出的根也删\n"
- "  -exec 命令 {} \\;（或 +）\n"
+ "  -printf 格式  按 %f %p %P %s %d %y %h %% 输出；转义支持 \\n \\t \\r \\0 \\a \\b \\f \\v \\\\\n"
+ "  -prune  命中目录后不再进入其子树\n"
+ "  -depth  后序遍历：先处理子项再处理目录本身\n"
+ "  -delete  删除求值命中的项（隐含后序，默认不打印），数组/分支之外的项不受影响，\n"
+ "              连命令行给出的根也可删除；失败时打印错误并以非零退出\n"
+ "  -exec 命令 {} \\;  对每个命中项执行一次；\\; 或 + 可出现在表达式任意位置\n"
+ "  -exec 命令 {} +  每个 -exec 节点独立攒批，遍历结束时按表达式顺序各执行一次，\n"
+ "              单批超过 24000 字符提前执行\n"
+ "  -quit  求值后立即停止遍历（不再处理后续项）\n"
  "  -o / -or、! / -not、圆括号分组",
  "谓词之间默认是“与”；显式 -print/-print0/-printf/-exec/-delete 会抑制默认打印；\n"
- "-delete 失败或根目录不存在时退出码非零。", "ls(1) xargs(1) tree(1)"},
+ "-delete 是谓词而非全局开关：只在表达式求值到它时标记删除，遍历结束后才执行，\n"
+ "-delete 失败或根目录不存在时退出码非零。-execdir 在 Windows 上不支持并明确报错。", "ls(1) xargs(1) tree(1)"},
 
 {"expr", "表达式求值",
  "expr 表达式",

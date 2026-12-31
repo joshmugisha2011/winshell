@@ -775,7 +775,67 @@ try {
     if ($LASTEXITCODE -ne 124) { throw "xargs exit 255 check failed: exit=$LASTEXITCODE" }
 } finally {
     Remove-Item -LiteralPath $xp -Recurse -Force -ErrorAction SilentlyContinue
-}if ($Proof) {
+}
+Write-Host '[verify] find predicate, printf and -exec + semantics fixes (1.3.21)' -ForegroundColor Cyan
+$fp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_f_$PID")
+$fd = [IO.Path]::Combine($fp, 'd')
+$fdel = [IO.Path]::Combine($fp, 'delwork')
+[IO.Directory]::CreateDirectory((Join-Path $fd 'sub\deep')) | Out-Null
+[IO.Directory]::CreateDirectory((Join-Path $fd 'empty')) | Out-Null
+$fpw = $fp -replace '\\', '/'
+$fu8 = New-Object Text.UTF8Encoding($false)
+try {
+    [IO.File]::WriteAllBytes((Join-Path $fp 's0'), [byte[]]::new(0))
+    [IO.File]::WriteAllBytes((Join-Path $fp 's1'), [byte[]]::new(1))
+    [IO.File]::WriteAllBytes((Join-Path $fp 's512'), [byte[]]::new(512))
+    [IO.File]::WriteAllBytes((Join-Path $fp 's513'), [byte[]]::new(513))
+    [IO.File]::WriteAllBytes((Join-Path $fp 's1024'), [byte[]]::new(1024))
+    [IO.File]::WriteAllText((Join-Path $fd 'f1.txt'), 'x', $fu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fd 'sub\f2.log'), 'y', $fu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fd 'sub\deep\f3.TXT'), 'z', $fu8) | Out-Null
+    function Invoke-FindCheck([string]$a) {
+        $out = (& $shell -c "cd '$fpw'; find $a" 2>$null | Out-String)
+        $rc = $LASTEXITCODE
+        return @((($out -replace "`r`n", "`n").Trim()), $rc)
+    }
+    $r = Invoke-FindCheck ". -maxdepth 1 -type f -size 1024c"
+    if ($r[1] -ne 0 -or $r[0] -ne './s1024') { throw "find -size 1024c failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-FindCheck ". -maxdepth 1 -type f -size 513c"
+    if ($r[1] -ne 0 -or $r[0] -ne './s513') { throw "find -size 513c failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-FindCheck ". -type f -size 2 -name 's*' | sort"
+    if ($r[1] -ne 0 -or $r[0] -ne "./s1024`n./s513") { throw "find -size 2 failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-FindCheck ". -type f -iregex '.*\.txt' | sort"
+    if ($r[1] -ne 0 -or $r[0] -ne "./d/f1.txt`n./d/sub/deep/f3.TXT") { throw "find -iregex failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-FindCheck "d -type d -empty"
+    if ($r[1] -ne 0 -or $r[0] -ne 'd/empty') { throw "find -empty failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-FindCheck "d/sub -depth -type d -print"
+    if ($r[1] -ne 0 -or $r[0] -ne "d/sub/deep`nd/sub") { throw "find -depth order failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-FindCheck "d -type f -name '*.txt' -print -quit"
+    if ($r[1] -ne 0 -or $r[0] -ne 'd/f1.txt') { throw "find -quit failed: out=[$($r[0])] rc=$($r[1])" }
+    $null = & $shell -c "cd '$fpw'; find . -maxdepth 1 -name s1 -printf 'x\0y' > fout.bin" 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "find -printf nul command failed: exit=$LASTEXITCODE" }
+    $fb = [IO.File]::ReadAllBytes((Join-Path $fp 'fout.bin'))
+    if ($fb.Length -ne 3 -or $fb[0] -ne 120 -or $fb[1] -ne 0 -or $fb[2] -ne 121) { throw "find -printf NUL failed: len=$($fb.Length) bytes=$($fb -join ',')" }
+    $r = Invoke-FindCheck "d -type f -exec printf 'A[%s]\n' {} + -exec printf 'B[%s]\n' {} +"
+    $fl = $r[0] -split "`n"
+    if ($r[1] -ne 0 -or $fl.Count -ne 6 -or $fl[0] -notmatch '^A\[' -or $fl[2] -notmatch '^A\[' -or $fl[3] -notmatch '^B\[' -or $fl[5] -notmatch '^B\[') { throw "find multiple -exec + batching failed: out=[$($r[0])] rc=$($r[1])" }
+    foreach ($rep in 1..2) {
+        if (Test-Path -LiteralPath $fdel) { Remove-Item -LiteralPath $fdel -Recurse -Force }
+        [IO.Directory]::CreateDirectory((Join-Path $fdel 'sub.tmp')) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $fdel 'a.tmp'), '1', $fu8) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $fdel 'b.log'), '2', $fu8) | Out-Null
+        $r = Invoke-FindCheck "delwork -name '*.tmp' -delete -o -name 'b.log' -print"
+        if ($r[1] -ne 0 -or $r[0] -ne 'delwork/b.log') { throw "find -delete OR branch failed (rep $rep): out=[$($r[0])] rc=$($r[1])" }
+        if ((Test-Path -LiteralPath (Join-Path $fdel 'a.tmp')) -or (Test-Path -LiteralPath (Join-Path $fdel 'sub.tmp')) -or -not (Test-Path -LiteralPath (Join-Path $fdel 'b.log'))) { throw "find -delete OR branch filesystem state wrong (rep $rep)" }
+    }
+    foreach ($fbad in @('find . -maxdepth 1 -type x', 'find . -size x', 'find . -maxdepth -1', 'find . -mtime 2x', 'find d -execdir echo {} ;')) {
+        $null = & $shell -c "cd '$fpw'; $fbad" 2>$null
+        if ($LASTEXITCODE -ne 1) { throw "find strict option check failed for [$fbad]: exit=$LASTEXITCODE" }
+    }
+} finally {
+    Remove-Item -LiteralPath $fp -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }
     Push-Location (Join-Path (Get-Location) 'proof')

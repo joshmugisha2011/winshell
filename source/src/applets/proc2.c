@@ -91,7 +91,7 @@ typedef struct fentry {
 enum { FN_AND = 1, FN_OR, FN_NOT, FN_PRED };
 enum {
     FP_NAME, FP_INAME, FP_PATH, FP_TYPE, FP_EMPTY, FP_SIZE, FP_NEWER, FP_MTIME, FP_EXEC,
-    FP_PRUNE, FP_PRINTF, FP_REGEX, FP_PRINT, FP_QUIT
+    FP_PRUNE, FP_PRINTF, FP_REGEX, FP_PRINT, FP_QUIT, FP_DELETE
 };
 
 typedef struct fnode {
@@ -107,16 +107,20 @@ typedef struct fnode {
     struct fnode *left, *right;
     strvec *args; /* -exec 的命令模板，{} 为占位符 */
     int plus;     /* -exec ... + ：攒够一批再跑一次 */
+    int regex_icase; /* -iregex 忽略大小写 */
+    int size_unit;   /* -size 单位：1/2/512/1024/M/G；0 表示默认 512 */
+    strvec batch;    /* -exec ... + 为该节点单独攒批（多个 + 互不混用） */
+    size_t batch_chars;
+    int batch_init;
 } fnode;
 
 typedef struct {
     fnode *expr;
     int maxdepth, mindepth;
-    int zero, del, no_print, err;
+    int zero, no_print, err;
     int depth_first, pruned, emit_output, quit;
     const char *root_path;
-    strvec batch; /* -exec ... + 攒下来的路径 */
-    int batching;
+    int wants_delete;        /* 当前条目求值是否执行了 -delete */
 } findopts;
 
 /* Win32 错误码到 GNU find 常见措辞的映射，避免把 "No error" 打给用户 */
@@ -163,6 +167,7 @@ static void fnode_free(fnode *n) {
         sv_free(n->args);
         xfree(n->args);
     }
+    if (n->batch_init) sv_free(&n->batch);
     xfree(n);
 }
 
@@ -224,20 +229,12 @@ static int find_run_one(const fnode *n, const char *path) {
     return st == 0;
 }
 
-static const fnode *find_exec_node(const fnode *n) {
-    if (!n) return NULL;
-    if (n->kind == FN_PRED && n->pred == FP_EXEC) return n;
-    const fnode *hit = find_exec_node(n->left);
-    return hit ? hit : find_exec_node(n->right);
-}
-
-/* -exec ... + ：把所有命中路径作为参数拼成一条命令跑一次。
+/* -exec ... + ：把该节点攒下的命中路径作为参数拼成一条命令跑一次。
    每个含 {} 的参数按批次中的每个路径各展开成一个独立单词；不含 {} 的参数
-   原样出现一次，全部参数都不含 {} 时把批次路径追加在末尾。 */
-static void find_flush_batch(findopts *o) {
-    if (!o->batching || o->batch.count == 0) return;
-    const fnode *n = find_exec_node(o->expr);
-    if (!n || !n->args) return;
+   原样出现一次，全部参数都不含 {} 时把批次路径追加在末尾。
+   每个 -exec + 节点维护自己的批次，结束时按表达式顺序刷出（与 GNU 一致）。 */
+static void find_flush_node(fnode *n) {
+    if (!n || !n->args || !n->batch_init || n->batch.count == 0) return;
     strbuf line;
     sb_init(&line);
     int used = 0, emitted = 0;
@@ -245,9 +242,9 @@ static void find_flush_batch(findopts *o) {
         const char *w = n->args->items[i];
         if (strstr(w, "{}")) {
             used = 1;
-            for (size_t k = 0; k < o->batch.count; k++) {
+            for (size_t k = 0; k < n->batch.count; k++) {
                 if (emitted++) sb_addc(&line, ' ');
-                find_expand_word(&line, w, o->batch.items[k]);
+                find_expand_word(&line, w, n->batch.items[k]);
             }
         } else {
             if (emitted++) sb_addc(&line, ' ');
@@ -255,15 +252,22 @@ static void find_flush_batch(findopts *o) {
         }
     }
     if (!used) {
-        for (size_t k = 0; k < o->batch.count; k++) {
+        for (size_t k = 0; k < n->batch.count; k++) {
             if (emitted++) sb_addc(&line, ' ');
-            find_quote(&line, o->batch.items[k]);
+            find_quote(&line, n->batch.items[k]);
         }
     }
     if (g_shell) shell_eval_string(g_shell, sb_cstr(&line));
     sb_free(&line);
-    sv_clear(&o->batch);
-    o->batching = 0;
+    sv_clear(&n->batch);
+    n->batch_chars = 0;
+}
+
+static void find_flush_all(fnode *n) {
+    if (!n) return;
+    if (n->kind == FN_PRED && n->pred == FP_EXEC && n->plus) find_flush_node(n);
+    find_flush_all(n->left);
+    find_flush_all(n->right);
 }
 
 static void find_printf_emit(const char *fmt, const fentry *e) {
@@ -274,7 +278,12 @@ static void find_printf_emit(const char *fmt, const fentry *e) {
             case 'n': out("\n"); break;
             case 't': out("\t"); break;
             case 'r': out("\r"); break;
-            case '0': out("\0"); break;
+            case '0': io_write(ws_io, 0, "\0", 1); break;
+            case 'a': out("\a"); break;
+            case 'b': out("\b"); break;
+            case 'f': out("\f"); break;
+            case 'v': out("\v"); break;
+            case '\\': out("\\"); break;
             default: outf("%c", *p); break;
             }
             continue;
@@ -316,7 +325,7 @@ static void find_printf_emit(const char *fmt, const fentry *e) {
     }
 }
 
-static int fnode_eval(const fnode *n, const fentry *e, findopts *o) {    if (!n) return 1;
+static int fnode_eval(fnode *n, const fentry *e, findopts *o) {    if (!n) return 1;
     switch (n->kind) {
     case FN_AND: return fnode_eval(n->left, e, o) && fnode_eval(n->right, e, o);
     case FN_OR: return fnode_eval(n->left, e, o) || fnode_eval(n->right, e, o);
@@ -328,15 +337,22 @@ static int fnode_eval(const fnode *n, const fentry *e, findopts *o) {    if (!n)
     case FP_INAME: return fnmatch_simple(n->arg, e->name, 1);
     case FP_PATH: return fnmatch_simple(n->arg, e->full, 0);
     case FP_TYPE:
-        if (n->type == 'f') return !e->is_dir;
-        if (n->type == 'd') return e->is_dir;
-        if (n->type == 'l') return 0;
+        if (n->type == 'f') return !e->is_dir && !e->is_link;
+        if (n->type == 'd') return e->is_dir && !e->is_link;
+        if (n->type == 'l') return e->is_link;
         return 0;
-    case FP_EMPTY: return e->is_dir ? dir_is_empty(e->full) : (e->size == 0);
-    case FP_SIZE:
-        if (n->size_op == '>') return e->size > n->size_ref;
-        if (n->size_op == '<') return e->size < n->size_ref;
-        return e->size == n->size_ref;
+    case FP_EMPTY:
+        if (e->is_link) return 0;
+        return e->is_dir ? dir_is_empty(e->full) : (e->size == 0);
+    case FP_SIZE: {
+        unsigned long long sz = e->size > 0 ? (unsigned long long)e->size : 0;
+        unsigned long long unit = n->size_unit > 0 ? (unsigned long long)n->size_unit : 512ULL;
+        unsigned long long blocks = sz == 0 ? 0 : (sz - 1) / unit + 1;
+        unsigned long long ref = n->size_ref > 0 ? (unsigned long long)n->size_ref : 0;
+        if (n->size_op == '>') return blocks > ref;
+        if (n->size_op == '<') return blocks < ref;
+        return blocks == ref;
+    }
     case FP_NEWER: return e->mtime > n->newer_ft;
     case FP_MTIME: {
         FILETIME now;
@@ -350,8 +366,14 @@ static int fnode_eval(const fnode *n, const fentry *e, findopts *o) {    if (!n)
     }
     case FP_EXEC:
         if (n->plus) {
-            sv_push(&o->batch, e->full);
-            o->batching = 1;
+            if (!n->batch_init) {
+                sv_init(&n->batch);
+                n->batch_init = 1;
+            }
+            size_t plen = strlen(e->full) + 4;
+            if (n->batch.count > 0 && n->batch_chars + plen > 24000) find_flush_node(n);
+            n->batch_chars += plen;
+            sv_push(&n->batch, e->full);
             return 1;
         }
         return find_run_one(n, e->full);
@@ -368,8 +390,11 @@ static int fnode_eval(const fnode *n, const fentry *e, findopts *o) {    if (!n)
     case FP_QUIT:
         o->quit = 1;
         return 1;
+    case FP_DELETE:
+        o->wants_delete = 1;
+        return 1;
     case FP_REGEX: {
-        regex *re = re_compile(n->arg, 0, 0);
+        regex *re = re_compile(n->arg, 0, n->regex_icase);
         if (!re) return 0;
         re_match m[2];
         size_t len = strlen(e->full);
@@ -387,7 +412,8 @@ typedef struct {
     int ntok;
     int pos;
     int err;
-    int action; /* 表达式里已有 -exec/-printf 等动作，不再默认 -print */
+    int action;     /* 表达式里已有 -exec/-printf 等动作，不再默认 -print */
+    int has_delete; /* -delete 隐含 -depth */
 } fparse;
 
 
@@ -398,7 +424,66 @@ static int f_is_primary_start(const char *t) {
            strcmp(t, "-newer") == 0 || strcmp(t, "-mtime") == 0 || strcmp(t, "-exec") == 0 ||
            strcmp(t, "-execdir") == 0 || strcmp(t, "-prune") == 0 ||
            strcmp(t, "-printf") == 0 || strcmp(t, "-regex") == 0 || strcmp(t, "-iregex") == 0 ||
-           strcmp(t, "-print") == 0 || strcmp(t, "-print0") == 0 || strcmp(t, "-quit") == 0;
+           strcmp(t, "-print") == 0 || strcmp(t, "-print0") == 0 || strcmp(t, "-quit") == 0 ||
+           strcmp(t, "-delete") == 0;
+}
+
+static int f_parse_nonneg(const char *v, long *out) {
+    if (!v || !*v) return -1;
+    for (const char *p = v; *p; p++)
+        if (!isdigit((unsigned char)*p)) return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long val = strtoul(v, &end, 10);
+    if (errno == ERANGE || !end || *end || val > 2147483647UL) return -1;
+    *out = (long)val;
+    return 0;
+}
+
+static int f_parse_size(const char *v, int *op, long long *ref, int *unit) {
+    if (!v || !*v) return -1;
+    int o = '=';
+    if (*v == '+') { o = '>'; v++; }
+    else if (*v == '-') { o = '<'; v++; }
+    if (!*v) return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long n = strtoull(v, &end, 10);
+    if (errno == ERANGE || !end || end == v || n > 0x7fffffffffffffffULL) return -1;
+    int u = 512;
+    if (*end) {
+        if (end[1]) return -1;
+        switch (*end) {
+        case 'c': u = 1; break;
+        case 'w': u = 2; break;
+        case 'b': u = 512; break;
+        case 'k': u = 1024; break;
+        case 'M': u = 1024 * 1024; break;
+        case 'G': u = 1024 * 1024 * 1024; break;
+        default: return -1;
+        }
+    }
+    *op = o;
+    *ref = (long long)n;
+    *unit = u;
+    return 0;
+}
+
+static int f_parse_time(const char *v, int *op, long long *days) {
+    if (!v || !*v) return -1;
+    int o = '=';
+    if (*v == '+') { o = '>'; v++; }
+    else if (*v == '-') { o = '<'; v++; }
+    if (!*v) return -1;
+    for (const char *p = v; *p; p++)
+        if (!isdigit((unsigned char)*p)) return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long n = strtoull(v, &end, 10);
+    if (errno == ERANGE || !end || *end || n > 0x7fffffffffffffffULL) return -1;
+    *op = o;
+    *days = (long long)n;
+    return 0;
 }
 
 static fnode *fparse_or(fparse *c);
@@ -438,6 +523,14 @@ static fnode *fparse_primary(fparse *c) {
     }
     if (strcmp(t, "-quit") == 0) {
         n->pred = FP_QUIT;
+        c->action = 1;
+        c->pos++;
+        return n;
+    }
+    if (strcmp(t, "-delete") == 0) {
+        n->pred = FP_DELETE;
+        c->action = 1;
+        c->has_delete = 1;
         c->pos++;
         return n;
     }
@@ -468,6 +561,7 @@ static fnode *fparse_primary(fparse *c) {
         }
         n->pred = FP_REGEX;
         n->arg = c->tok[c->pos + 1];
+        n->regex_icase = (strcmp(t, "-iregex") == 0);
         c->pos += 2;
         return n;
     }
@@ -489,11 +583,24 @@ static fnode *fparse_primary(fparse *c) {
             fnode_free(n);
             return NULL;
         }
-        n->type = c->tok[c->pos + 1][0];
+        const char *tv = c->tok[c->pos + 1];
+        if (strlen(tv) != 1 || (tv[0] != 'f' && tv[0] != 'd' && tv[0] != 'l')) {
+            errf("find: Unknown argument to -type: %s\n", tv);
+            c->err = 1;
+            fnode_free(n);
+            return NULL;
+        }
+        n->type = tv[0];
         c->pos += 2;
         return n;
     }
-    if (strcmp(t, "-exec") == 0 || strcmp(t, "-execdir") == 0) {
+    if (strcmp(t, "-execdir") == 0) {
+        errf("find: -execdir is not supported on Windows\n");
+        c->err = 1;
+        fnode_free(n);
+        return NULL;
+    }
+    if (strcmp(t, "-exec") == 0) {
         n->pred = FP_EXEC;
         c->action = 1;
         n->args = (strvec *)xmalloc(sizeof *n->args);
@@ -506,7 +613,7 @@ static fnode *fparse_primary(fparse *c) {
                 i++;
                 break;
             }
-            if (strcmp(c->tok[i], "+") == 0 && i == c->ntok - 1) {
+            if (strcmp(c->tok[i], "+") == 0) {
                 n->plus = 1;
                 closed = 1;
                 i++;
@@ -536,15 +643,12 @@ static fnode *fparse_primary(fparse *c) {
             return NULL;
         }
         const char *v = c->tok[c->pos + 1];
-        n->size_op = '=';
-        if (*v == '+') {
-            n->size_op = '>';
-            v++;
-        } else if (*v == '-') {
-            n->size_op = '<';
-            v++;
+        if (f_parse_size(v, &n->size_op, &n->size_ref, &n->size_unit) != 0) {
+            errf("find: invalid -size argument '%s'\n", v);
+            c->err = 1;
+            fnode_free(n);
+            return NULL;
         }
-        n->size_ref = atoll(v);
         c->pos += 2;
         return n;
     }
@@ -556,10 +660,12 @@ static fnode *fparse_primary(fparse *c) {
             return NULL;
         }
         const char *v = c->tok[c->pos + 1];
-        n->mtime_op = '=';
-        if (*v == '+') { n->mtime_op = '>'; v++; }
-        else if (*v == '-') { n->mtime_op = '<'; v++; }
-        n->mtime_days = atoll(v);
+        if (f_parse_time(v, &n->mtime_op, &n->mtime_days) != 0) {
+            errf("find: invalid -mtime argument '%s'\n", v);
+            c->err = 1;
+            fnode_free(n);
+            return NULL;
+        }
         c->pos += 2;
         return n;
     }
@@ -636,12 +742,22 @@ static void find_emit(const char *full, findopts *o, int *found) {
     (*found)++;
 }
 
-static int find_entry_ok(const findopts *o, const fentry *e) {
+static int find_entry_ok(findopts *o, const fentry *e) {
     if (e->depth < o->mindepth) return 0;
-    return fnode_eval(o->expr, e, (findopts *)o);
+    return fnode_eval(o->expr, e, o);
 }
+static void find_delete_entry(findopts *o, const char *full, int is_dir) {
+    wchar_t *w = path_to_win(full);
+    BOOL ok = is_dir ? RemoveDirectoryW(w) : DeleteFileW(w);
+    if (!ok) {
+        errf("find: cannot delete '%s': %s\n", full, find_err_text(GetLastError()));
+        o->err = 1;
+    }
+    xfree(w);
+}
+
 static void find_walk(const char *dirpath, int depth, findopts *o, int *found) {
-    if (o->maxdepth >= 0 && depth > o->maxdepth) return;
+    if (o->maxdepth >= 0 && depth >= o->maxdepth) return;
     diriter it;
     if (dir_open(&it, dirpath) != 0) {
         errf("find: '%s': %s\n", dirpath, ws_strerror());
@@ -650,6 +766,7 @@ static void find_walk(const char *dirpath, int depth, findopts *o, int *found) {
     }
     direntry e;
     while (dir_next(&it, &e) > 0) {
+        if (o->quit) { xfree(e.name); break; }
         if (strcmp(e.name, ".") == 0 || strcmp(e.name, "..") == 0) {
             xfree(e.name);
             continue;
@@ -670,49 +787,34 @@ static void find_walk(const char *dirpath, int depth, findopts *o, int *found) {
         memcpy(&fe.mtime, &e.mtime, sizeof(FILETIME));
         fe.depth = edepth;
         fe.is_link = e.is_link;
-        o->pruned = 0;
-        o->emit_output = 0;
-        int hit = find_entry_ok(o, &fe);
-        int pruned = o->pruned;
-        int did_emit = o->emit_output;
-        if (o->depth_first && e.is_dir && !e.is_link) {
-            /* -depth：先递归处理子项，再输出/删除目录本身 */
-            if (!pruned) find_walk(full, edepth, o, found);
-            if (hit && !o->del && (did_emit || !o->no_print)) find_emit(full, o, found);
-            if (hit && o->del) {
-                wchar_t *w = path_to_win(full);
-                if (!RemoveDirectoryW(w)) {
-                    errf("find: cannot delete '%s': %s\n", full, find_err_text(GetLastError()));
-                    o->err = 1;
-                }
-                xfree(w);
-            }
+        int is_real_dir = e.is_dir && !e.is_link;
+        if (o->depth_first && is_real_dir) {
+            /* -depth：先递归子项，再对目录本身求值（-empty/-delete/-exec 顺序与 GNU 一致） */
+            find_walk(full, edepth, o, found);
+            if (o->quit) { xfree(full); xfree(e.name); break; }
+            o->pruned = 0;
+            o->emit_output = 0;
+            o->wants_delete = 0;
+            int hit = find_entry_ok(o, &fe);
+            int did_emit = o->emit_output;
+            int wants_del = o->wants_delete;
+            if (hit && (did_emit || !o->no_print)) find_emit(full, o, found);
+            if (hit && wants_del) find_delete_entry(o, full, 1);
             xfree(full);
             xfree(e.name);
             continue;
         }
-        if (hit && o->del) {
-            /* 目录要后序删除：先递归，空了再 RemoveDirectory */
-            if (!e.is_dir) {
-                wchar_t *w = path_to_win(full);
-                if (!DeleteFileW(w)) {
-                    errf("find: cannot delete '%s': %s\n", full, find_err_text(GetLastError()));
-                    o->err = 1;
-                }
-                xfree(w);
-            }
-        } else if (hit && (did_emit || !o->no_print)) {
-            find_emit(full, o, found);
-        }
-        if (e.is_dir && !e.is_link && !pruned) find_walk(full, edepth, o, found);
-        if (hit && o->del && e.is_dir) {
-            wchar_t *w = path_to_win(full);
-            if (!RemoveDirectoryW(w)) {
-                errf("find: cannot delete '%s': %s\n", full, find_err_text(GetLastError()));
-                o->err = 1;
-            }
-            xfree(w);
-        }
+        o->pruned = 0;
+        o->emit_output = 0;
+        o->wants_delete = 0;
+        int hit = find_entry_ok(o, &fe);
+        int pruned = o->pruned;
+        int did_emit = o->emit_output;
+        int wants_del = o->wants_delete;
+        if (hit && (did_emit || !o->no_print)) find_emit(full, o, found);
+        if (hit && wants_del && !is_real_dir) find_delete_entry(o, full, e.is_dir);
+        if (is_real_dir && !pruned && !o->quit) find_walk(full, edepth, o, found);
+        if (hit && wants_del && is_real_dir) find_delete_entry(o, full, 1);
         xfree(full);
         xfree(e.name);
         if (o->quit) break;
@@ -722,7 +824,7 @@ static void find_walk(const char *dirpath, int depth, findopts *o, int *found) {
 
 /* find — 遍历目录树并按表达式筛选。
  * 用法：find 路径... [表达式]
- * 要点：支持 -name -type -size -mtime -exec；不跟随重解析点。
+ * 要点：支持 -name/-type/-size/-mtime/-exec/-delete/-printf；不跟随后解析点。
  */
 int applet_find(int argc, char **argv) {
     strvec roots;
@@ -731,48 +833,81 @@ int applet_find(int argc, char **argv) {
     memset(&o, 0, sizeof(o));
     o.maxdepth = -1;
     o.mindepth = 0;
-    sv_init(&o.batch);
+
     int i = 1;
     for (; i < argc; i++) {
         if (argv[i][0] == '-' && argv[i][1]) break;
         if (strcmp(argv[i], "(") == 0 || strcmp(argv[i], "!") == 0) break;
         sv_push(&roots, argv[i]);
     }
-    /* 选项可以出现在表达式里的任何位置，先摘出来再解析谓词 */
+    /* 选项（-maxdepth/-mindepth/-depth）可以出现在表达式任意位置；
+       按谓词元数跳过参数，避免把 -name -depth 之类的模式参数误当全局选项。 */
     strvec toks;
     sv_init(&toks);
-    int explicit_print = 0;
-    (void)explicit_print;
+    int bad_opt = 0;
     for (; i < argc; i++) {
         const char *a = argv[i];
-        if (strcmp(a, "-maxdepth") == 0 && i + 1 < argc) {
-            o.maxdepth = atoi(argv[++i]);
+        if (strcmp(a, "-maxdepth") == 0) {
+            long v = 0;
+            if (i + 1 >= argc) {
+                errf("find: missing argument to `-maxdepth'\n");
+                bad_opt = 1;
+                break;
+            }
+            if (f_parse_nonneg(argv[++i], &v) != 0) {
+                errf("find: invalid argument '%s' to '-maxdepth'\n", argv[i]);
+                bad_opt = 1;
+                break;
+            }
+            o.maxdepth = (int)v;
             continue;
         }
-        if (strcmp(a, "-mindepth") == 0 && i + 1 < argc) {
-            o.mindepth = atoi(argv[++i]);
-            continue;
-        }
-        if (strcmp(a, "-delete") == 0) {
-            o.del = 1;
+        if (strcmp(a, "-mindepth") == 0) {
+            long v = 0;
+            if (i + 1 >= argc) {
+                errf("find: missing argument to `-mindepth'\n");
+                bad_opt = 1;
+                break;
+            }
+            if (f_parse_nonneg(argv[++i], &v) != 0) {
+                errf("find: invalid argument '%s' to '-mindepth'\n", argv[i]);
+                bad_opt = 1;
+                break;
+            }
+            o.mindepth = (int)v;
             continue;
         }
         if (strcmp(a, "-depth") == 0) { o.depth_first = 1; continue; }
         if (strcmp(a, "--") == 0) continue;
-        sv_push(&toks, a); /* 谓词的参数也在这里，交给表达式解析器判断 */
+        sv_push(&toks, a);
+        if (strcmp(a, "-name") == 0 || strcmp(a, "-iname") == 0 || strcmp(a, "-path") == 0 ||
+            strcmp(a, "-type") == 0 || strcmp(a, "-regex") == 0 || strcmp(a, "-iregex") == 0 ||
+            strcmp(a, "-size") == 0 || strcmp(a, "-mtime") == 0 || strcmp(a, "-newer") == 0 ||
+            strcmp(a, "-printf") == 0) {
+            if (i + 1 < argc) sv_push(&toks, argv[++i]);
+        } else if (strcmp(a, "-exec") == 0 || strcmp(a, "-execdir") == 0) {
+            for (i++; i < argc; i++) {
+                sv_push(&toks, argv[i]);
+                if (strcmp(argv[i], ";") == 0 || strcmp(argv[i], "+") == 0) break;
+            }
+        }
+    }
+    if (bad_opt) {
+        sv_free(&toks);
+        sv_free(&roots);
+        return 1;
     }
     fparse c;
     memset(&c, 0, sizeof c);
     c.tok = toks.items;
     c.ntok = (int)toks.count;
     if (c.ntok) o.expr = fparse_or(&c);
-    /* -delete 隐含 -depth 且默认不打印；只有显式 -print/-print0 才输出 */
-    if (o.del) o.depth_first = 1;
-    o.no_print = find_exec_node(o.expr) != NULL || c.action || (o.del && !explicit_print);
+    if (c.has_delete) o.depth_first = 1;
+    o.no_print = (c.action != 0);
     if (c.err || (c.ntok && c.pos != c.ntok)) {
         if (!c.err) errf("find: paths must precede expression\n");
         fnode_free(o.expr);
-        sv_free(&o.batch);
+    
         sv_free(&roots);
         sv_free(&toks);
         return 1;
@@ -780,6 +915,7 @@ int applet_find(int argc, char **argv) {
     if (roots.count == 0) sv_push(&roots, ".");
     int found = 0;
     for (size_t k = 0; k < roots.count; k++) {
+        if (o.quit) break;
         const char *root = roots.items[k];
         if (!ws_file_exists(root) && !ws_is_dir(root)) {
             errf("find: '%s': No such file or directory\n", root);
@@ -789,6 +925,8 @@ int applet_find(int argc, char **argv) {
         wchar_t *wroot = path_to_win(root);
         DWORD root_attrs = wroot ? GetFileAttributesW(wroot) : INVALID_FILE_ATTRIBUTES;
         xfree(wroot);
+        int root_attr_dir = root_attrs != INVALID_FILE_ATTRIBUTES &&
+                            (root_attrs & FILE_ATTRIBUTE_DIRECTORY);
         /* 命令行给的目录联接也只当普通条目：不跟进去，避免 junction 环。 */
         int is_dir = ws_is_dir(root) &&
                      !(root_attrs != INVALID_FILE_ATTRIBUTES &&
@@ -807,46 +945,40 @@ int applet_find(int argc, char **argv) {
         direntry info;
         if (ws_entry_info(root, &info) == 0)
             memcpy(&fe.mtime, &info.mtime, sizeof(FILETIME));
-        int root_hit = 0, root_pruned = 0, root_did_emit = 0;
+        int root_hit = 0, root_pruned = 0, root_did_emit = 0, root_wants_delete = 0;
         if (!(o.depth_first && is_dir)) {
             o.pruned = 0;
             o.emit_output = 0;
+            o.wants_delete = 0;
             root_hit = find_entry_ok(&o, &fe);
             root_pruned = o.pruned;
             root_did_emit = o.emit_output;
-            if (root_hit && !o.del && (root_did_emit || !o.no_print)) find_emit(root, &o, &found);
+            root_wants_delete = o.wants_delete;
+            if (root_hit && (root_did_emit || !o.no_print)) find_emit(root, &o, &found);
         }
-        xfree(base);
         o.root_path = root;
-        if (is_dir && !root_pruned) find_walk(root, 0, &o, &found);
-        if (o.depth_first && is_dir) {
+        if (is_dir && !root_pruned && !o.quit) find_walk(root, 0, &o, &found);
+        if (o.depth_first && is_dir && !o.quit) {
             o.pruned = 0;
             o.emit_output = 0;
+            o.wants_delete = 0;
             root_hit = find_entry_ok(&o, &fe);
             root_did_emit = o.emit_output;
-            if (root_hit && !o.del && (root_did_emit || !o.no_print)) find_emit(root, &o, &found);
+            root_wants_delete = o.wants_delete;
+            if (root_hit && (root_did_emit || !o.no_print)) find_emit(root, &o, &found);
         }
-        /* -delete 要连命令行给出的根目录/根文件一起删：目录必须等子树清空后再删 */
-        if (root_hit && o.del) {
-            wchar_t *w = path_to_win(root);
-            int ok = is_dir ? RemoveDirectoryW(w) : DeleteFileW(w);
-            if (!ok) {
-                errf("find: cannot delete '%s': %s\n", root, find_err_text(GetLastError()));
-                o.err = 1;
-            }
-            xfree(w);
-        }
+        if (root_hit && root_wants_delete) find_delete_entry(&o, root, root_attr_dir ? 1 : 0);
+        xfree(base);
         if (o.quit) break;
     }
-    find_flush_batch(&o);
+    find_flush_all(o.expr);
     fnode_free(o.expr);
-    sv_free(&o.batch);
+
     sv_free(&roots);
     sv_free(&toks);
     (void)found;
     return o.err ? 1 : 0;
 }
-
 /* ------------------------------------------------------------------- expr */
 
 /* expr values are either integers or strings, and a comparison must know
