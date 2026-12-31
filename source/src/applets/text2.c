@@ -327,6 +327,78 @@ static int sort_apply_mod_char(sortkey *k, char c) {
     }
 }
 
+
+/* 已废弃的零基键语法 +F[.C][修饰符] [-G[.D][修饰符]]：
+   GNU sort 仍接受，等价于 -k (F+1)[.(C+1)],G[.D]。
+   字段号为零基，起始字符偏移加 1 后与 -k 的列号一致，结束字符偏移直接作为
+   -k 的结束列号（两者都是“计入该字符为止”）。修饰符与 -k 共用一张表。 */
+static int sort_old_mod_ok(char c) {
+    return c=='n'||c=='g'||c=='r'||c=='f'||c=='M'||c=='V'||c=='h'||c=='b'||c=='d'||c=='i';
+}
+
+static int sort_old_pos_parse(const char *s, int is_start, int *field, int *ch, int *has_ch, const char **mods) {
+    if (!s || s[0] != (is_start ? '+' : '-') || !isdigit((unsigned char)s[1])) return 0;
+    const char *p = s + 1;
+    char *endp = NULL;
+    long f = strtol(p, &endp, 10);
+    if (f < 0 || f > 1000000000L) return 0;
+    p = endp;
+    *field = (int)f;
+    *has_ch = 0;
+    *ch = 0;
+    if (*p == '.') {
+        p++;
+        if (!isdigit((unsigned char)*p)) return 0;
+        long c = strtol(p, &endp, 10);
+        if (c < 0 || c > 1000000000L) return 0;
+        p = endp;
+        *has_ch = 1;
+        *ch = (int)c;
+    }
+    for (const char *q = p; *q; q++) if (!sort_old_mod_ok(*q)) return 0;
+    *mods = p;
+    return 1;
+}
+
+static int sort_parse_old_key(const char *plus, const char *minus) {
+    if (sort_nkeys >= SORT_MAX_KEYS) {
+        errf("sort: too many keys\n");
+        return -1;
+    }
+    int sf = 0, sc = 0, shc = 0, ef = 0, ec = 0, ehc = 0;
+    const char *smods = NULL, *emods = NULL;
+    if (!sort_old_pos_parse(plus, 1, &sf, &sc, &shc, &smods)) {
+        errf("sort: invalid field specification '%s'\n", plus);
+        return -1;
+    }
+    if (minus && !sort_old_pos_parse(minus, 0, &ef, &ec, &ehc, &emods)) {
+        errf("sort: invalid field specification '%s'\n", minus);
+        return -1;
+    }
+    sortkey *k = &sort_keys[sort_nkeys];
+    memset(k, 0, sizeof(*k));
+    k->start = sf + 1;
+    k->start_char = shc ? sc + 1 : 0;
+    if (minus) {
+        k->end = ef;
+        k->end_char = ehc ? ec : 0;
+    }
+    for (const char *q = smods; q && *q; q++) {
+        if (sort_apply_mod_char(k, *q) < 0) {
+            errf("sort: invalid ordering option: '%s'\n", q);
+            return -1;
+        }
+    }
+    for (const char *q = emods; q && *q; q++) {
+        if (sort_apply_mod_char(k, *q) < 0) {
+            errf("sort: invalid ordering option: '%s'\n", q);
+            return -1;
+        }
+    }
+    sort_nkeys++;
+    return 0;
+}
+
 static int sort_parse_key(const char *spec) {
     if (sort_nkeys >= SORT_MAX_KEYS) {
         errf("sort: too many keys\n");
@@ -451,8 +523,22 @@ int applet_sort(int argc, char **argv) {
     const char *outfile = NULL;
     int i = 1;
     for (; i < argc; i++) {
-        if (argv[i][0] != '-' || !argv[i][1]) break;
-        if (strcmp(argv[i], "--") == 0) {
+        if (argv[i][0] == '+') {
+            int tf = 0, tc = 0, thc = 0; const char *tm = NULL;
+            if (sort_old_pos_parse(argv[i], 1, &tf, &tc, &thc, &tm)) {
+                const char *plusArg = argv[i];
+                const char *minus = NULL;
+                if (i + 1 < argc) {
+                    int ef = 0, ec = 0, ehc = 0; const char *em = NULL;
+                    if (sort_old_pos_parse(argv[i + 1], 0, &ef, &ec, &ehc, &em)) {
+                        minus = argv[++i];
+                    }
+                }
+                if (sort_parse_old_key(plusArg, minus) < 0) return 2;
+                continue;
+            }
+        }
+        if (argv[i][0] != '-' || !argv[i][1]) break;        if (strcmp(argv[i], "--") == 0) {
             i++;
             break;
         }

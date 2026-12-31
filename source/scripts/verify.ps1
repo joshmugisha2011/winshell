@@ -835,6 +835,39 @@ try {
 } finally {
     Remove-Item -LiteralPath $fp -Recurse -Force -ErrorAction SilentlyContinue
 }
+Write-Host '[verify] sort obsolete +POS/-POS key syntax (1.3.22)' -ForegroundColor Cyan
+$sp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_s_$PID")
+[IO.Directory]::CreateDirectory($sp) | Out-Null
+$sf = [IO.Path]::Combine($sp, 's.txt'); $sf2 = [IO.Path]::Combine($sp, 's2.txt')
+$su8 = New-Object Text.UTF8Encoding($false)
+try {
+    [IO.File]::WriteAllText($sf, "b 2`na 10`nc 1`nd 02`n", $su8) | Out-Null
+    [IO.File]::WriteAllText($sf2, "ba`nab`nca`nbb`n", $su8) | Out-Null
+    $spw = $sp -replace '\\', '/'
+    function Invoke-SortOld([string]$a, [string]$fc) {
+        $out = (& $shell -c "sort $a '$spw/$fc'" 2>$null | Out-String)
+        $rc = $LASTEXITCODE
+        return @((($out -replace "`r`n", "`n").Trim()), $rc)
+    }
+    $r = Invoke-SortOld '+1' 's.txt'
+    if ($r[1] -ne 0 -or $r[0] -ne "d 02`nc 1`na 10`nb 2") { throw "sort +1 failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-SortOld '+1 -2n' 's.txt'
+    if ($r[1] -ne 0 -or $r[0] -ne "c 1`nb 2`nd 02`na 10") { throw "sort +1 -2n failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-SortOld '+1 -2r' 's.txt'
+    if ($r[1] -ne 0 -or $r[0] -ne "b 2`na 10`nc 1`nd 02") { throw "sort +1 -2r failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-SortOld '+0.0 -0.1' 's2.txt'
+    if ($r[1] -ne 0 -or $r[0] -ne "ab`nba`nbb`nca") { throw "sort +0.0 -0.1 failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-SortOld '+0.1 -0.2' 's2.txt'
+    if ($r[1] -ne 0 -or $r[0] -ne "ba`nca`nab`nbb") { throw "sort +0.1 -0.2 failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-SortOld '+0 +1' 's.txt'
+    if ($r[1] -ne 0 -or $r[0] -ne "a 10`nb 2`nc 1`nd 02") { throw "sort +0 +1 failed: out=[$($r[0])] rc=$($r[1])" }
+    foreach ($sbad in @("sort +1x '$spw/s2.txt'", "sort -2 '$spw/s2.txt'")) {
+        $null = & $shell -c $sbad 2>$null
+        if ($LASTEXITCODE -ne 2) { throw "sort obsolete strict check failed for [$sbad]: exit=$LASTEXITCODE" }
+    }
+} finally {
+    Remove-Item -LiteralPath $sp -Recurse -Force -ErrorAction SilentlyContinue
+}
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }
