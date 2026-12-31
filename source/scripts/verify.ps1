@@ -422,6 +422,70 @@ if ($LASTEXITCODE -ne 1 -or $trBadRange -notmatch 'reverse collating sequence or
     throw "tr reverse range check failed: exit=$LASTEXITCODE output=$trBadRange"
 }
 
+Write-Host '[verify] streaming line filters and uniq/cut/fold/rev fixes (1.3.16)' -ForegroundColor Cyan
+$lineFilterCmd = @'
+printf 'a\na\nb\n' | uniq -c
+echo "---"
+printf 'a one\na two\nb one\nA three\n' | uniq -w 0
+echo "---"
+printf 'p\np\nq\nr\nr\nr\n' | uniq -D
+echo "---"
+printf 'a:b:c\n1:2:3\n' | cut -d: -f1,3
+echo "---"
+printf 'abcdef\n' | cut -n -c2-4
+echo "---"
+printf 'hello world' | fold -s -w 6 | od -An -tx1 | tr -d ' \n'
+echo ""
+echo "---"
+printf 'abcdef' | fold -w 4
+echo ""
+echo "---"
+printf 'abc' | rev
+echo "---"
+printf 'a\r\nb\r\n' | dos2unix | od -An -tx1 | tr -d ' \n'
+echo ""
+printf 'a\nb\r\nc' | unix2dos | od -An -tx1 | tr -d ' \n'
+echo ""
+coproc cut -d: -f2
+echo a:b:c >&${COPROC[1]}
+read -r l <&${COPROC[0]}
+echo "cut=$l"
+eval "exec ${COPROC[1]}>&-"
+wait
+echo done=$?
+'@
+$lfFile = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_lf_verify_$PID.sh")
+$lfA = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_lf_a_$PID.txt")
+$lfB = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_lf_b_$PID.txt")
+try {
+    [IO.File]::WriteAllText($lfFile, $lineFilterCmd, (New-Object Text.UTF8Encoding($false)))
+    $lfOut = (& $shell $lfFile 2>&1 | Out-String).TrimEnd()
+    $lfExpected = @('      2 a','      1 b','---','a one','---','p','p','r','r','r','---','a:c','1:3','---','bcd','---','68656c6c6f200a776f726c64','---','abcd','ef','---','cba','---','610a620a','610d0a620d0a63','cut=b','done=0') -join "`n"
+    if ($LASTEXITCODE -ne 0 -or ($lfOut -replace "`r`n", "`n") -ne $lfExpected) {
+        throw "streaming line filter regression failed: exit=$LASTEXITCODE output=$lfOut"
+    }
+    [IO.File]::WriteAllText($lfA, "1:2`n3:4`n", (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText($lfB, "5:6`n7:8`n", (New-Object Text.UTF8Encoding($false)))
+    $cutFiles = (& $shell -c "cut -d: -f2 `"$lfA`" `"$lfB`"" 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or ($cutFiles -replace "`r`n", "`n") -ne "2`n4`n6`n8") {
+        throw "cut multi-file regression failed: exit=$LASTEXITCODE output=$cutFiles"
+    }
+    $revFiles = (& $shell -c "printf 'abc\n' > `"$lfA`"; printf 'xyz\n' > `"$lfB`"; rev `"$lfA`" `"$lfB`"" 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or ($revFiles -replace "`r`n", "`n") -ne "cba`nzyx") {
+        throw "rev multi-file regression failed: exit=$LASTEXITCODE output=$revFiles"
+    }
+} finally {
+    Remove-Item -LiteralPath $lfFile, $lfA, $lfB -Force -ErrorAction SilentlyContinue
+}
+$cutBad = (& $shell -c 'cut -d: -f0' 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 1 -or $cutBad -notmatch 'invalid range') {
+    throw "cut invalid range check failed: exit=$LASTEXITCODE output=$cutBad"
+}
+$foldBad = (& $shell -c 'fold -w 0' 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 1 -or $foldBad -notmatch 'invalid number of columns') {
+    throw "fold zero width check failed: exit=$LASTEXITCODE output=$foldBad"
+}
+
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

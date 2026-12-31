@@ -467,13 +467,114 @@ static void uniq_split_delim(const char *data, size_t len, char delim, strvec *o
     if (start < len) sv_push_own(out, xstrndup(data + start, len - start));
 }
 
+static int uniq_equal(const char *a, const char *b, int skip_fields, int skip_chars,
+                      int width, int width_set, int icase) {
+    const char *ka = uniq_key(a, skip_fields, skip_chars);
+    const char *kb = uniq_key(b, skip_fields, skip_chars);
+    if (width_set) {
+        if (width == 0) return 1; /* -w0 compares zero characters: all keys equal */
+        if (icase) return ws_strncasecmp(ka, kb, (size_t)width) == 0;
+        return strncmp(ka, kb, (size_t)width) == 0;
+    }
+    return icase ? ws_strcasecmp(ka, kb) == 0 : strcmp(ka, kb) == 0;
+}
+
+/* Read one NUL-delimited record. Unlike text_reader_line this does not strip
+   trailing CR bytes, because with -z CR is ordinary data. */
+static int uniq_read_nul(text_reader *r, strbuf *line) {
+    sb_reset(line);
+    for (;;) {
+        size_t avail = r->len - r->pos;
+        if (avail) {
+            const char *start = r->buf + r->pos;
+            const char *z = (const char *)memchr(start, '\0', avail);
+            if (z) {
+                sb_add(line, start, (size_t)(z - start));
+                r->pos += (size_t)(z - start) + 1;
+                return 1;
+            }
+            sb_add(line, start, avail);
+            r->pos = r->len = 0;
+        }
+        if (r->eof) return line->len ? 1 : 0;
+        size_t got = 0;
+        int rc = fs_read_chunk(r->h, r->buf, sizeof r->buf, &got);
+        if (rc < 0) return -1;
+        if (rc == 0) { r->eof = 1; continue; }
+        r->len = got;
+        r->pos = 0;
+    }
+}
+
+static int uniq_read_record(text_reader *r, int zero, strbuf *line) {
+    if (zero) return uniq_read_nul(r, line);
+    int had = 0;
+    return text_reader_line(r, line, &had);
+}
+
+typedef struct {
+    HANDLE file;
+    int is_file;
+    int broken;
+} uniq_sink;
+
+static int uniq_sink_write(uniq_sink *s, const char *data, size_t len) {
+    if (!len) return 0;
+    if (s->is_file) {
+        if (fs_write_all(s->file, data, len) < 0) { s->broken = 1; return -1; }
+        return 0;
+    }
+    io_write(ws_io, 0, data, len);
+    if (ws_pipe_broken()) { s->broken = 1; return -1; }
+    return 0;
+}
+
+static int uniq_emit_line(uniq_sink *s, const char *line, size_t count,
+                          int count_flag, char eol) {
+    strbuf b;
+    sb_init(&b);
+    if (count_flag) sb_printf(&b, "%7zu ", count);
+    sb_adds(&b, line ? line : "");
+    sb_addc(&b, eol);
+    int rc = uniq_sink_write(s, b.data ? b.data : "", b.len);
+    sb_free(&b);
+    return rc;
+}
+
 int applet_uniq(int argc, char **argv) {
     int count = 0, only_dup = 0, only_uniq = 0, icase = 0;
     int all_dup = 0, zero = 0;
-    int skip_fields = 0, skip_chars = 0, width = 0;
+    int skip_fields = 0, skip_chars = 0, width = 0, width_set = 0;
     int i = 1;
-    int status = 0;
     for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (strcmp(argv[i], "--count") == 0) { count = 1; continue; }
+        if (strcmp(argv[i], "--repeated") == 0) { only_dup = 1; continue; }
+        if (strcmp(argv[i], "--all-repeated") == 0) { all_dup = 1; continue; }
+        if (strcmp(argv[i], "--unique") == 0) { only_uniq = 1; continue; }
+        if (strcmp(argv[i], "--ignore-case") == 0) { icase = 1; continue; }
+        if (strcmp(argv[i], "--zero-terminated") == 0) { zero = 1; continue; }
+        if (strcmp(argv[i], "--skip-fields") == 0 || strcmp(argv[i], "--skip-chars") == 0 ||
+            strcmp(argv[i], "--check-chars") == 0) {
+            int kind = strcmp(argv[i], "--skip-fields") == 0 ? 'f'
+                     : strcmp(argv[i], "--skip-chars") == 0 ? 's' : 'w';
+            if (i + 1 >= argc) {
+                errf("uniq: option '%s' requires an argument\n", argv[i]);
+                return 1;
+            }
+            const char *v = argv[++i];
+            if (kind == 'f') skip_fields = atoi(v);
+            else if (kind == 's') skip_chars = atoi(v);
+            else { width = atoi(v); width_set = 1; }
+            continue;
+        }
+        if (strncmp(argv[i], "--skip-fields=", 14) == 0) { skip_fields = atoi(argv[i] + 14); continue; }
+        if (strncmp(argv[i], "--skip-chars=", 13) == 0) { skip_chars = atoi(argv[i] + 13); continue; }
+        if (strncmp(argv[i], "--check-chars=", 14) == 0) { width = atoi(argv[i] + 14); width_set = 1; continue; }
+        if (argv[i][0] == '-' && argv[i][1] == '-') {
+            errf("uniq: unrecognized option '%s'\n", argv[i]);
+            return 1;
+        }
         if (argv[i][0] != '-' || !argv[i][1]) break;
         if (strncmp(argv[i], "-f", 2) == 0) {
             const char *v = argv[i][2] ? argv[i] + 2 : (i + 1 < argc ? argv[++i] : NULL);
@@ -500,6 +601,7 @@ int applet_uniq(int argc, char **argv) {
                 return 1;
             }
             width = atoi(v);
+            width_set = 1;
             continue;
         }
         for (const char *p = argv[i] + 1; *p; p++) {
@@ -523,75 +625,85 @@ int applet_uniq(int argc, char **argv) {
         errf("uniq: %s: %s\n", infile, ws_strerror());
         return 1;
     }
-    strbuf sb;
-    sb_init(&sb);
-    if (fs_read_all(h, &sb) < 0) {
-        errf("uniq: %s: %s\n", infile, ws_strerror());
-        if (h != ws_io->in) fs_close(h);
-        sb_free(&sb);
-        return 1;
-    }
-    if (h != ws_io->in) fs_close(h);
-    strvec lines;
-    sv_init(&lines);
-    if (zero) uniq_split_delim(sb.data ? sb.data : "", sb.len, '\0', &lines);
-    else split_lines(sb.data ? sb.data : "", sb.len, &lines);
-    char eol = zero ? '\0' : '\n';
-    strbuf out;
-    sb_init(&out);
-    size_t k = 0;
-    while (k < lines.count) {
-        const char *base = lines.items[k];
-        const char *key = uniq_key(base, skip_fields, skip_chars);
-        size_t run = 1;
-        while (k + run < lines.count) {
-            const char *okey = uniq_key(lines.items[k + run], skip_fields, skip_chars);
-            int eq;
-            if (width > 0) {
-                eq = icase ? (ws_strncasecmp(key, okey, (size_t)width) == 0)
-                           : (strncmp(key, okey, (size_t)width) == 0);
-            } else {
-                eq = icase ? (ws_strcasecmp(key, okey) == 0) : (strcmp(key, okey) == 0);
-            }
-            if (!eq) break;
-            run++;
+    uniq_sink sink;
+    memset(&sink, 0, sizeof(sink));
+    if (outfile) {
+        if (fs_open_write(outfile, 0, &sink.file) < 0) {
+            errf("uniq: %s: %s\n", outfile, ws_strerror());
+            if (h != ws_io->in) fs_close(h);
+            return 1;
         }
+        sink.is_file = 1;
+    }
+    char eol = zero ? '\0' : '\n';
+    text_reader r;
+    text_reader_init(&r, h);
+    strbuf prev, cur;
+    sb_init(&prev);
+    sb_init(&cur);
+    size_t run = 0;
+    int have = 0;
+    int status = 0;
+    for (;;) {
+        sb_reset(&cur);
+        int rc = uniq_read_record(&r, zero, &cur);
+        if (rc < 0) {
+            errf("uniq: %s: %s\n", infile, ws_strerror());
+            status = 1;
+            break;
+        }
+        if (rc == 0) break;
+        const char *line = cur.data ? cur.data : "";
+        if (!have) {
+            sb_reset(&prev);
+            sb_add(&prev, line, cur.len);
+            run = 1;
+            have = 1;
+            continue;
+        }
+        if (uniq_equal(prev.data ? prev.data : "", line, skip_fields, skip_chars,
+                       width, width_set, icase)) {
+            run++;
+            if (all_dup && !only_uniq) {
+                if (run == 2) {
+                    if (uniq_emit_line(&sink, prev.data ? prev.data : "", 0, 0, eol) < 0) { status = sink.broken ? 141 : 1; break; }
+                }
+                if (uniq_emit_line(&sink, line, 0, 0, eol) < 0) { status = sink.broken ? 141 : 1; break; }
+            }
+        } else {
+            if (!all_dup) {
+                int show = 1;
+                if (only_dup && run < 2) show = 0;
+                if (only_uniq && run > 1) show = 0;
+                if (show) {
+                    if (uniq_emit_line(&sink, prev.data ? prev.data : "", run, count, eol) < 0) {
+                        status = sink.broken ? 141 : 1;
+                        break;
+                    }
+                }
+            }
+            strbuf tmp = prev;
+            prev = cur;
+            cur = tmp;
+            sb_reset(&cur);
+            run = 1;
+        }
+        if (!sink.is_file) io_flush(ws_io);
+    }
+    if (have && !all_dup && status == 0) {
         int show = 1;
         if (only_dup && run < 2) show = 0;
         if (only_uniq && run > 1) show = 0;
-        if (all_dup) {
-            if (run >= 2 && !only_uniq) {
-                for (size_t t = 0; t < run; t++) {
-                    sb_adds(&out, lines.items[k + t]);
-                    sb_addc(&out, eol);
-                }
-            }
-        } else if (show) {
-            if (count) {
-                sb_printf(&out, "%7zu ", run);
-                sb_adds(&out, base);
-                sb_addc(&out, eol);
-            } else {
-                sb_adds(&out, base);
-                sb_addc(&out, eol);
-            }
-        }
-        k += run;
+        if (show && uniq_emit_line(&sink, prev.data ? prev.data : "", run, count, eol) < 0)
+            status = sink.broken ? 141 : 1;
     }
-    if (outfile) {
-        if (xwrite_str(outfile, out.data ? out.data : "", out.len, 0) < 0) {
-            errf("uniq: %s: %s\n", outfile, ws_strerror());
-            status = 1;
-        }
-    } else {
-        io_write(ws_io, 0, out.data ? out.data : "", out.len);
-    }
-    sb_free(&out);
-    sv_free(&lines);
-    sb_free(&sb);
+    if (!sink.is_file) io_flush(ws_io);
+    if (sink.is_file) fs_close(sink.file);
+    if (h != ws_io->in) fs_close(h);
+    sb_free(&prev);
+    sb_free(&cur);
     return status;
 }
-
 /* ------------------------------------------------------------------- cut */
 
 static int range_contains(const int *lo, const int *hi, int n, int value) {
@@ -603,36 +715,137 @@ static int range_contains(const int *lo, const int *hi, int n, int value) {
 static int parse_ranges(const char *spec, int *lo, int *hi, int max) {
     int n = 0;
     const char *p = spec;
-    while (*p && n < max) {
-        char *endp = NULL;
-        int a = 0, b;
+    if (!*p) return -1;
+    while (*p) {
+        if (n >= max) return -1;
+        int a = 0, b = 0;
+        int has_lo = 0, has_hi = 0;
         if (isdigit((unsigned char)*p)) {
-            a = (int)strtol(p, &endp, 10);
+            char *endp = NULL;
+            long v = strtol(p, &endp, 10);
+            if (v < 1 || v > 100000000L) return -1;
+            a = (int)v;
             p = endp;
+            has_lo = 1;
         }
-        b = a;
         if (*p == '-') {
             p++;
             if (isdigit((unsigned char)*p)) {
-                b = (int)strtol(p, &endp, 10);
+                char *endp = NULL;
+                long v = strtol(p, &endp, 10);
+                if (v < 1 || v > 100000000L) return -1;
+                b = (int)v;
                 p = endp;
             } else {
-                b = -1;
+                b = -1; /* N- : open ended */
             }
+            has_hi = 1;
+        } else {
+            if (!has_lo) return -1;
+            b = a;
+            has_hi = 1;
         }
+        if (!has_lo) {
+            /* -M is accepted as 1-M; a bare '-' is not a valid list. */
+            if (b <= 0) return -1;
+            a = 1;
+        }
+        if (!has_hi || b == 0) return -1;
+        if (b != -1 && b < a) return -1;
         lo[n] = a;
         hi[n] = b;
         n++;
-        if (*p == ',') p++;
-        else break;
+        if (*p == ',') {
+            p++;
+            if (!*p) return -1;
+            continue;
+        }
+        if (*p) return -1;
     }
     return n;
 }
 
-/* cut — 按字段或字符切分。
- * 用法：cut -f 列表 [-d 分隔符] / -c 列表
- * 要点：只支持单字节分隔符。
- */
+static int cut_process_line(strbuf *outb, const char *line, int mode, char delim,
+                            int complement, int only_delimited,
+                            const int *lo, const int *hi, int n, const char *od) {
+    if (mode == 1) {
+        if (!delim || !strchr(line, delim)) {
+            if (!only_delimited) {
+                sb_adds(outb, line);
+                sb_addc(outb, '\n');
+            }
+            return 0;
+        }
+        strvec fields;
+        sv_init(&fields);
+        /* split manually: strtok would merge runs of delimiters and lose
+           the empty fields that cut has to be able to select */
+        const char *fs = line;
+        for (;;) {
+            const char *fe = strchr(fs, delim);
+            if (!fe) {
+                sv_push(&fields, fs);
+                break;
+            }
+            char *piece = xstrndup(fs, (size_t)(fe - fs));
+            sv_push_own(&fields, piece);
+            fs = fe + 1;
+        }
+        int printed = 0;
+        for (size_t f = 0; f < fields.count; f++) {
+            int idx = (int)f + 1;
+            int take = range_contains(lo, hi, n, idx);
+            if (complement) take = !take;
+            if (!take) continue;
+            if (printed) sb_adds(outb, od);
+            sb_adds(outb, fields.items[f]);
+            printed = 1;
+        }
+        sb_addc(outb, '\n');
+        sv_free(&fields);
+    } else {
+        size_t len = strlen(line);
+        int printed = 0;
+        for (size_t c = 0; c < len; c++) {
+            int idx = (int)c + 1;
+            int take = range_contains(lo, hi, n, idx);
+            if (complement) take = !take;
+            if (!take) continue;
+            sb_addc(outb, line[c]);
+            printed = 1;
+        }
+        if (printed || !only_delimited) sb_addc(outb, '\n');
+    }
+    return 0;
+}
+
+static int cut_stream(HANDLE h, int mode, char delim, int complement, int only_delimited,
+                      const int *lo, const int *hi, int n, const char *od) {
+    text_reader r;
+    text_reader_init(&r, h);
+    strbuf line, outb;
+    sb_init(&line);
+    sb_init(&outb);
+    int status = 0;
+    for (;;) {
+        int rc = text_reader_line(&r, &line, NULL);
+        if (rc < 0) { status = 1; break; }
+        if (rc == 0) break;
+        cut_process_line(&outb, line.data ? line.data : "", mode, delim, complement,
+                         only_delimited, lo, hi, n, od);
+        if (outb.len) {
+            io_write(ws_io, 0, outb.data, outb.len);
+            io_flush(ws_io);
+            outb.len = 0;
+        }
+        if (ws_pipe_broken()) { status = 141; break; }
+        if (ws_cancel_requested()) { status = 130; break; }
+    }
+    sb_free(&outb);
+    sb_free(&line);
+    return status;
+}
+
 int applet_cut(int argc, char **argv) {
     int lo[128], hi[128], n = 0;
     int mode = 0;
@@ -641,163 +854,98 @@ int applet_cut(int argc, char **argv) {
     const char *outdelim = NULL;
     int i = 1;
     for (; i < argc; i++) {
-        if (argv[i][0] != '-' || !argv[i][1]) break;
-        if (strcmp(argv[i], "-d") == 0) {
+        const char *a = argv[i];
+        if (strcmp(a, "--") == 0) { i++; break; }
+        if (strcmp(a, "--complement") == 0) { complement = 1; continue; }
+        if (strcmp(a, "--only-delimited") == 0) { only_delimited = 1; continue; }
+        if (strcmp(a, "--output-delimiter") == 0 || strcmp(a, "--delimiter") == 0) {
             if (i + 1 >= argc) {
-                errf("cut: option requires an argument -- 'd'\n");
+                errf("cut: option '%s' requires an argument\n", a);
                 return 1;
             }
             const char *v = argv[++i];
-            if (strlen(v) != 1) {
-                errf("cut: the delimiter must be a single character\n");
-                return 1;
-            }
+            if (a[2] == 'd') {
+                if (strlen(v) != 1) { errf("cut: the delimiter must be a single character\n"); return 1; }
+                delim = v[0];
+            } else outdelim = v;
+            continue;
+        }
+        if (strncmp(a, "--output-delimiter=", 19) == 0) { outdelim = a + 19; continue; }
+        if (strncmp(a, "--delimiter=", 12) == 0) {
+            const char *v = a + 12;
+            if (strlen(v) != 1) { errf("cut: the delimiter must be a single character\n"); return 1; }
             delim = v[0];
             continue;
         }
-        if (strncmp(argv[i], "-d", 2) == 0) {
-            const char *v = argv[i] + 2;
-            if (strlen(v) != 1) {
-                errf("cut: the delimiter must be a single character\n");
-                return 1;
-            }
+        if (strcmp(a, "--fields") == 0 || strcmp(a, "--characters") == 0 || strcmp(a, "--bytes") == 0) {
+            if (i + 1 >= argc) { errf("cut: option '%s' requires an argument\n", a); return 1; }
+            mode = a[2] == 'f' ? 1 : a[2] == 'c' ? 2 : 3;
+            const char *v = argv[++i];
+            n = parse_ranges(v, lo, hi, 128);
+            if (n < 0) { errf("cut: invalid range: '%s'\n", v); return 1; }
+            continue;
+        }
+        if (strncmp(a, "--fields=", 9) == 0 || strncmp(a, "--characters=", 13) == 0 ||
+            strncmp(a, "--bytes=", 8) == 0) {
+            const char *v = a[2] == 'f' ? a + 9 : a[2] == 'c' ? a + 13 : a + 8;
+            mode = a[2] == 'f' ? 1 : a[2] == 'c' ? 2 : 3;
+            n = parse_ranges(v, lo, hi, 128);
+            if (n < 0) { errf("cut: invalid range: '%s'\n", v); return 1; }
+            continue;
+        }
+        if (strcmp(a, "-s") == 0) { only_delimited = 1; continue; }
+        if (strcmp(a, "-n") == 0) continue; /* -n is accepted for POSIX compatibility */
+        if (a[0] != '-' || !a[1]) break;
+        if (a[1] == 'd') {
+            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!v) { errf("cut: option requires an argument -- 'd'\n"); return 1; }
+            if (strlen(v) != 1) { errf("cut: the delimiter must be a single character\n"); return 1; }
             delim = v[0];
             continue;
         }
-        if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
-            mode = 1;
-            n = parse_ranges(argv[++i], lo, hi, 128);
+        if (a[1] == 'f' || a[1] == 'c' || a[1] == 'b') {
+            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!v) { errf("cut: option requires an argument -- '%c'\n", a[1]); return 1; }
+            mode = a[1] == 'f' ? 1 : a[1] == 'c' ? 2 : 3;
+            n = parse_ranges(v, lo, hi, 128);
+            if (n < 0) { errf("cut: invalid range: '%s'\n", v); return 1; }
             continue;
         }
-        if (strncmp(argv[i], "-f", 2) == 0 && argv[i][2]) {
-            mode = 1;
-            n = parse_ranges(argv[i] + 2, lo, hi, 128);
-            continue;
-        }
-        if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
-            mode = 2;
-            n = parse_ranges(argv[++i], lo, hi, 128);
-            continue;
-        }
-        if (strncmp(argv[i], "-c", 2) == 0 && argv[i][2]) {
-            mode = 2;
-            n = parse_ranges(argv[i] + 2, lo, hi, 128);
-            continue;
-        }
-        if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
-            mode = 3;
-            n = parse_ranges(argv[++i], lo, hi, 128);
-            continue;
-        }
-        if (strncmp(argv[i], "-b", 2) == 0 && argv[i][2]) {
-            mode = 3;
-            n = parse_ranges(argv[i] + 2, lo, hi, 128);
-            continue;
-        }
-        if (strcmp(argv[i], "-s") == 0) {
-            only_delimited = 1;
-            continue;
-        }
-        if (strcmp(argv[i], "--complement") == 0) {
-            complement = 1;
-            continue;
-        }
-        if (strcmp(argv[i], "--output-delimiter") == 0 && i + 1 < argc) {
-            outdelim = argv[++i];
-            continue;
-        }
-        if (strncmp(argv[i], "--output-delimiter=", 19) == 0) {
-            outdelim = argv[i] + 19;
-            continue;
-        }
-        errf("cut: invalid option -- '%s'\n", argv[i]);
+        if (a[1] == 's' && !a[2]) { only_delimited = 1; continue; }
+        errf("cut: invalid option -- '%s'\n", a);
         return 1;
     }
     if (!mode) {
         errf("cut: you must specify a list of bytes, characters, or fields\n");
         return 1;
     }
-    const char *path = (i < argc) ? argv[i] : "-";
-    HANDLE h;
-    if (fs_open_read(path, &h) < 0) {
-        errf("cut: %s: %s\n", path, ws_strerror());
-        return 1;
-    }
-    strbuf sb;
-    sb_init(&sb);
-    if (fs_read_all(h, &sb) < 0) {
-        errf("cut: %s: %s\n", path, ws_strerror());
-        if (h != ws_io->in) fs_close(h);
-        sb_free(&sb);
-        return 1;
-    }
-    if (h != ws_io->in) fs_close(h);
-    strvec lines;
-    sv_init(&lines);
-    split_lines(sb.data ? sb.data : "", sb.len, &lines);
-    strbuf outb;
-    sb_init(&outb);
-    /* --output-delimiter 允许整串，而不只是一个字符 */
     char odelim[2] = {delim, 0};
     const char *od = outdelim ? outdelim : odelim;
-    for (size_t k = 0; k < lines.count; k++) {
-        const char *line = lines.items[k];
-        if (mode == 1) {
-            if (!delim || !strchr(line, delim)) {
-                if (!only_delimited) {
-                    sb_adds(&outb, line);
-                    sb_addc(&outb, '\n');
-                }
-                continue;
-            }
-            strvec fields;
-            sv_init(&fields);
-            /* split manually: strtok would merge runs of delimiters and lose
-               the empty fields that cut has to be able to select */
-            const char *fs = line;
-            for (;;) {
-                const char *fe = strchr(fs, delim);
-                if (!fe) {
-                    sv_push(&fields, fs);
-                    break;
-                }
-                char *piece = xstrndup(fs, (size_t)(fe - fs));
-                sv_push_own(&fields, piece);
-                fs = fe + 1;
-            }
-            int printed = 0;
-            for (size_t f = 0; f < fields.count; f++) {
-                int idx = (int)f + 1;
-                int take = range_contains(lo, hi, n, idx);
-                if (complement) take = !take;
-                if (!take) continue;
-                if (printed) sb_adds(&outb, od);
-                sb_adds(&outb, fields.items[f]);
-                printed = 1;
-            }
-            sb_addc(&outb, '\n');
-            sv_free(&fields);
-        } else {
-            size_t len = strlen(line);
-            int printed = 0;
-            for (size_t c = 0; c < len; c++) {
-                int idx = (int)c + 1;
-                int take = range_contains(lo, hi, n, idx);
-                if (complement) take = !take;
-                if (!take) continue;
-                sb_addc(&outb, line[c]);
-                printed = 1;
-            }
-            if (printed || !only_delimited) sb_addc(&outb, '\n');
+    int status = 0;
+    int nfiles = argc - i;
+    if (nfiles == 0) {
+        status = cut_stream(ws_io->in, mode, delim, complement, only_delimited, lo, hi, n, od);
+        if (ws_pipe_broken()) status = 141;
+        return status;
+    }
+    for (; i < argc; i++) {
+        HANDLE h;
+        if (fs_open_read(argv[i], &h) < 0) {
+            errf("cut: %s: %s\n", argv[i], ws_strerror());
+            status = 1;
+            continue;
+        }
+        int st = cut_stream(h, mode, delim, complement, only_delimited, lo, hi, n, od);
+        if (h != ws_io->in) fs_close(h);
+        if (st == 1) {
+            errf("cut: %s: %s\n", argv[i], ws_strerror());
+            status = 1;
+        } else if (st != 0) {
+            return st;
         }
     }
-    io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
-    sb_free(&outb);
-    sv_free(&lines);
-    sb_free(&sb);
-    return 0;
+    return status;
 }
-
 /* -------------------------------------------------------------------- tr */
 
 static int tr_expand(const char *s, int *out, int *n, int max) {
@@ -1144,6 +1292,30 @@ int applet_tac(int argc, char **argv) {
  * 用法：rev [文件...]
  * 要点：按 UTF-8 码点反转，不拆坏多字节字符。
  */
+static int rev_stream(HANDLE h) {
+    text_reader r;
+    text_reader_init(&r, h);
+    strbuf line, outb;
+    sb_init(&line);
+    sb_init(&outb);
+    int status = 0;
+    for (;;) {
+        int rc = text_reader_line(&r, &line, NULL);
+        if (rc < 0) { status = 1; break; }
+        if (rc == 0) break;
+        sb_reset(&outb);
+        for (size_t j = line.len; j > 0; j--) sb_addc(&outb, line.data[j - 1]);
+        sb_addc(&outb, '\n');
+        io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
+        io_flush(ws_io);
+        if (ws_pipe_broken()) { status = 141; break; }
+        if (ws_cancel_requested()) { status = 130; break; }
+    }
+    sb_free(&outb);
+    sb_free(&line);
+    return status;
+}
+
 int applet_rev(int argc, char **argv) {
     int i = 1;
     for (; i < argc; i++) {
@@ -1155,29 +1327,29 @@ int applet_rev(int argc, char **argv) {
         }
         break;
     }
-    const char *path = (i < argc) ? argv[i] : "-";
-    HANDLE h;
-    if (fs_open_read(path, &h) < 0) {
-        errf("rev: %s: %s\n", path, ws_strerror());
-        return 1;
+    int status = 0;
+    if (i >= argc) {
+        status = rev_stream(ws_io->in);
+        return status;
     }
-    strbuf sb;
-    sb_init(&sb);
-    fs_read_all(h, &sb);
-    if (h != ws_io->in) fs_close(h);
-    strvec lines;
-    sv_init(&lines);
-    split_lines(sb.data ? sb.data : "", sb.len, &lines);
-    for (size_t k = 0; k < lines.count; k++) {
-        size_t len = strlen(lines.items[k]);
-        for (size_t j = len; j > 0; j--) io_write(ws_io, 0, lines.items[k] + j - 1, 1);
-        out("\n");
+    for (; i < argc; i++) {
+        HANDLE h;
+        if (fs_open_read(argv[i], &h) < 0) {
+            errf("rev: %s: %s\n", argv[i], ws_strerror());
+            status = 1;
+            continue;
+        }
+        int st = rev_stream(h);
+        if (h != ws_io->in) fs_close(h);
+        if (st == 1) {
+            errf("rev: %s: %s\n", argv[i], ws_strerror());
+            status = 1;
+        } else if (st != 0) {
+            return st;
+        }
     }
-    sv_free(&lines);
-    sb_free(&sb);
-    return 0;
+    return status;
 }
-
 /* nl 的选项值可以贴着写（-w2、-ba）也可以分开写（-w 2、-b a） */
 static const char *nl_value(int argc, char **argv, int *i, const char *a) {
     if (a[2]) return a + 2;
@@ -1284,6 +1456,85 @@ static int fold_cols(const char *s, size_t n, int bytes_mode) {
     return col;
 }
 
+static int fold_stream(HANDLE h, int width, int break_spaces, int bytes_mode) {
+    text_reader r;
+    text_reader_init(&r, h);
+    strbuf src, line;
+    sb_init(&src);
+    sb_init(&line);
+    int status = 0;
+    for (;;) {
+        int had_nl = 0;
+        int rc = text_reader_line(&r, &src, &had_nl);
+        if (rc < 0) { status = 1; break; }
+        if (rc == 0) break;
+        int col = 0, last_space = -1;
+        sb_reset(&line);
+        const char *data = src.data ? src.data : "";
+        for (size_t k = 0; k < src.len; k++) {
+            char c = data[k];
+            int add;
+            if (bytes_mode || (c != '\t' && c != '\b' && c != '\r')) add = 1;
+            else if (c == '\t') add = 8 - (col % 8);
+            else if (c == '\b') add = col > 0 ? -1 : 0;
+            else add = -col;
+            /* A character that would push the line past `width` starts a new one. */
+            if (width > 0 && line.len > 0 && col + add > width) {
+                if (break_spaces && last_space > 0) {
+                    io_write(ws_io, 0, line.data, (size_t)last_space);
+                    out("\n");
+                    size_t rest = line.len - (size_t)last_space;
+                    memmove(line.data, line.data + last_space, rest);
+                    line.len = rest;
+                    line.data[rest] = 0;
+                    col = fold_cols(line.data, rest, bytes_mode);
+                    last_space = -1;
+                    for (size_t t = 0; t < rest; t++)
+                        if (line.data[t] == ' ' || line.data[t] == '\t') last_space = (int)t + 1;
+                } else {
+                    io_write(ws_io, 0, line.data, line.len);
+                    out("\n");
+                    sb_reset(&line);
+                    col = 0;
+                    last_space = -1;
+                }
+                io_flush(ws_io);
+                if (bytes_mode || (c != '\t' && c != '\b' && c != '\r')) add = 1;
+                else if (c == '\t') add = 8;
+                else if (c == '\b') add = 0;
+                else add = 0;
+            }
+            sb_addc(&line, c);
+            col += add;
+            if (col < 0) col = 0;
+            if (c == ' ' || c == '\t') last_space = (int)line.len;
+        }
+        io_write(ws_io, 0, line.data ? line.data : "", line.len);
+        if (had_nl) out("\n");
+        io_flush(ws_io);
+        if (ws_pipe_broken()) { status = 141; break; }
+        if (ws_cancel_requested()) { status = 130; break; }
+    }
+    sb_free(&line);
+    sb_free(&src);
+    return status;
+}
+
+static int fold_set_width(const char *v, int *width) {
+    if (!v) {
+        errf("fold: option requires an argument -- 'w'\n");
+        return -1;
+    }
+    char *end = NULL;
+    long w = strtol(v, &end, 10);
+    if (!end || end == v || *end || w <= 0 || w > 1000000L) {
+        errf("fold: invalid number of columns: '%s'\n", v);
+        return -1;
+    }
+    *width = (int)w;
+    return 0;
+}
+
 int applet_fold(int argc, char **argv) {
     int width = 80, break_spaces = 0, bytes_mode = 0;
     int i = 1;
@@ -1293,17 +1544,31 @@ int applet_fold(int argc, char **argv) {
             i++;
             break;
         }
+        if (strcmp(a, "--spaces") == 0) { break_spaces = 1; continue; }
+        if (strcmp(a, "--bytes") == 0) { bytes_mode = 1; continue; }
+        if (strcmp(a, "--width") == 0) {
+            if (i + 1 >= argc) {
+                errf("fold: option '--width' requires an argument\n");
+                return 1;
+            }
+            if (fold_set_width(argv[++i], &width) < 0) return 1;
+            continue;
+        }
+        if (strncmp(a, "--width=", 8) == 0) {
+            if (fold_set_width(a + 8, &width) < 0) return 1;
+            continue;
+        }
+        if (a[0] == '-' && a[1] == '-') {
+            errf("fold: unrecognized option '%s'\n", a);
+            return 1;
+        }
         if (a[0] != '-' || !a[1]) break;
         for (const char *p = a + 1; *p; p++) {
             if (*p == 's') break_spaces = 1;
             else if (*p == 'b') bytes_mode = 1;
             else if (*p == 'w') {
                 const char *v = p[1] ? p + 1 : (i + 1 < argc ? argv[++i] : NULL);
-                if (!v) {
-                    errf("fold: option requires an argument -- 'w'\n");
-                    return 1;
-                }
-                width = atoi(v);
+                if (fold_set_width(v, &width) < 0) return 1;
                 break;
             } else {
                 errf("fold: invalid option -- '%c'\n", *p);
@@ -1311,73 +1576,26 @@ int applet_fold(int argc, char **argv) {
             }
         }
     }
-    const char *path = (i < argc) ? argv[i] : "-";
-    HANDLE h;
-    if (fs_open_read(path, &h) < 0) {
-        errf("fold: %s: %s\n", path, ws_strerror());
-        return 1;
-    }
-    strbuf sb;
-    sb_init(&sb);
-    fs_read_all(h, &sb);
-    if (h != ws_io->in) fs_close(h);
-    int col = 0, last_space = -1;
-    strbuf line;
-    sb_init(&line);
-    for (size_t k = 0; k < sb.len; k++) {
-        char c = sb.data[k];
-        if (c == '\n') {
-            io_write(ws_io, 0, line.data ? line.data : "", line.len);
-            out("\n");
-            sb_reset(&line);
-            col = 0;
-            last_space = -1;
+    int status = 0;
+    if (i >= argc) return fold_stream(ws_io->in, width, break_spaces, bytes_mode);
+    for (; i < argc; i++) {
+        HANDLE h;
+        if (fs_open_read(argv[i], &h) < 0) {
+            errf("fold: %s: %s\n", argv[i], ws_strerror());
+            status = 1;
             continue;
         }
-        int add;
-        if (bytes_mode || (c != '\t' && c != '\b' && c != '\r')) add = 1;
-        else if (c == '\t') add = 8 - (col % 8);
-        else if (c == '\b') add = col > 0 ? -1 : 0;
-        else add = -col;
-        /* A character that would push the line past `width` starts a new one. */
-        if (width > 0 && line.len > 0 && col + add > width) {
-            if (break_spaces && last_space > 0) {
-                io_write(ws_io, 0, line.data, (size_t)last_space);
-                out("\n");
-                size_t rest = line.len - (size_t)last_space;
-                memmove(line.data, line.data + last_space, rest);
-                line.len = rest;
-                line.data[rest] = 0;
-                col = fold_cols(line.data, rest, bytes_mode);
-                last_space = -1;
-                for (size_t t = 0; t < rest; t++)
-                    if (line.data[t] == ' ' || line.data[t] == '\t') last_space = (int)t + 1;
-            } else {
-                io_write(ws_io, 0, line.data, line.len);
-                out("\n");
-                sb_reset(&line);
-                col = 0;
-                last_space = -1;
-            }
-            if (bytes_mode || (c != '\t' && c != '\b' && c != '\r')) add = 1;
-            else if (c == '\t') add = 8;
-            else if (c == '\b') add = 0;
-            else add = 0;
+        int st = fold_stream(h, width, break_spaces, bytes_mode);
+        if (h != ws_io->in) fs_close(h);
+        if (st == 1) {
+            errf("fold: %s: %s\n", argv[i], ws_strerror());
+            status = 1;
+        } else if (st != 0) {
+            return st;
         }
-        sb_addc(&line, c);
-        col += add;
-        if (col < 0) col = 0;
-        if (c == ' ' || c == '\t') last_space = (int)line.len;
     }
-    if (line.len) {
-        io_write(ws_io, 0, line.data ? line.data : "", line.len);
-        out("\n");
-    }
-    sb_free(&line);
-    sb_free(&sb);
-    return 0;
+    return status;
 }
-
 /* split 的后缀：-d 用十进制、-a 定宽，否则按 a..z 的 26 进制字母 */
 static void split_name(char *buf, size_t cap, const char *prefix, long part, int alen, int numeric) {
     char tail[64];
@@ -1893,16 +2111,31 @@ int applet_dos2unix(int argc, char **argv) {
         break;
     }
     if (i >= argc) {
-        strbuf sb;
-        sb_init(&sb);
-        read_stdin_all(&sb);
+        /* Stream stdin in chunks: strip CR bytes and flush each chunk so the
+           converter can sit in a live pipeline or coprocess. */
+        char buf[65536];
         strbuf outb;
         sb_init(&outb);
-        for (size_t k = 0; k < sb.len; k++)
-            if (sb.data[k] != '\r') sb_addc(&outb, sb.data[k]);
-        io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
+        for (;;) {
+            size_t got = 0;
+            int rc = fs_read_chunk(ws_io->in, buf, sizeof buf, &got);
+            if (rc < 0) {
+                errf("dos2unix: %s\n", ws_strerror());
+                sb_free(&outb);
+                return 1;
+            }
+            if (rc == 0) break;
+            for (size_t k = 0; k < got; k++)
+                if (buf[k] != '\r') sb_addc(&outb, buf[k]);
+            if (outb.len) {
+                io_write(ws_io, 0, outb.data, outb.len);
+                io_flush(ws_io);
+                outb.len = 0;
+            }
+            if (ws_pipe_broken()) { sb_free(&outb); return 141; }
+            if (ws_cancel_requested()) { sb_free(&outb); return 130; }
+        }
         sb_free(&outb);
-        sb_free(&sb);
         return 0;
     }
     int status = 0;
@@ -1926,18 +2159,37 @@ int applet_unix2dos(int argc, char **argv) {
         break;
     }
     if (i >= argc) {
-        strbuf sb;
-        sb_init(&sb);
-        read_stdin_all(&sb);
+        /* Stream stdin in chunks; `prev` carries the previous input byte across
+           chunk boundaries so a CR at the end of one chunk still suppresses
+           the CR of a following LF. */
+        char buf[65536];
+        int prev = -1;
         strbuf outb;
         sb_init(&outb);
-        for (size_t k = 0; k < sb.len; k++) {
-            if (sb.data[k] == '\n' && (k == 0 || sb.data[k - 1] != '\r')) sb_adds(&outb, "\r\n");
-            else sb_addc(&outb, sb.data[k]);
+        for (;;) {
+            size_t got = 0;
+            int rc = fs_read_chunk(ws_io->in, buf, sizeof buf, &got);
+            if (rc < 0) {
+                errf("unix2dos: %s\n", ws_strerror());
+                sb_free(&outb);
+                return 1;
+            }
+            if (rc == 0) break;
+            for (size_t k = 0; k < got; k++) {
+                unsigned char c = (unsigned char)buf[k];
+                if (c == '\n' && prev != '\r') sb_adds(&outb, "\r\n");
+                else sb_addc(&outb, (char)c);
+                prev = c;
+            }
+            if (outb.len) {
+                io_write(ws_io, 0, outb.data, outb.len);
+                io_flush(ws_io);
+                outb.len = 0;
+            }
+            if (ws_pipe_broken()) { sb_free(&outb); return 141; }
+            if (ws_cancel_requested()) { sb_free(&outb); return 130; }
         }
-        io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
         sb_free(&outb);
-        sb_free(&sb);
         return 0;
     }
     int status = 0;
