@@ -383,4 +383,12 @@ nameref（\code{declare -n r=目标}）支持引用链最多 32 层、数组下�
 
 验证方面：新增 1.3.10 回归块，覆盖 15 个未知选项、11 个缺参数场景的退出码与错误文本、\code{env} 显式赋值打印/覆盖、\code{env -i} 仅保留赋值，以及 \code{date -d}、\code{seq -s/-w/-f}、\code{timeout}、\code{base64 -w}、\code{strings -a -n}、\code{factor} 等合法用法不回归；另与 Git Bash 提供的 GNU 工具逐项核对非法选项退出码（\code{timeout}/\code{env} 125，其余 1）并记录文字风格差异。\code{scripts/verify.ps1 -NoBuild} 全部通过（\code{man --verify} 160 条、\code{winshelld --selftest} 6/6）。版本统一升为 1.3.10 / 1.3.10.0，安装包与说明书重建并核对体积与摘要。
 
+\subsubsection{第三十九轮：awk 真嵌套数组 a[i][j]（1.3.11）}
+
+这一轮补齐长期列为未实现的 \code{awk} 真嵌套数组 \code{a[i][j]}。内部不再把嵌套下标混入 \code{a[i,j]} 的 SUBSEP 键，而是给子数组分配带长度前缀的内部名 \code{<parent>\textbackslash x1d<keylen>:<key>}，并把子数组本身放在数组表里；每次创建子数组时在父数组写入占位元素，使 \code{length(a)}、\code{for (k in a)} 与 \code{(i in a)} 都能看到这一层。\file{awk.c} 新增 \code{awk\_child\_array\_name()}、\code{scan\_bracket\_key()}、\code{parse\_array\_ref\_ps()}、\code{array\_name\_from\_chain()}、\code{lvalue\_resolve\_chain()} 与链式 \code{lvalue\_get\_chain()}/\code{lvalue\_set\_chain()}；表达式解析、语句赋值、复合赋值、后缀 \code{++}、\code{delete}、\code{length}、\code{in}、\code{for (k in a[i])}、\code{split}/\code{match} 第三参数、\code{getline} 目标以及函数子数组实参（按引用别名传递）都走同一套链式解析。
+
+删除与清理也按层级处理：\code{delete a[i][j]} 删除子数组元素及其可能的深子树，\code{delete a[i]} 同时移除父数组占位与整棵子树，\code{delete a} 清空当前数组并移除所有后代子数组，同时保留数组本身；\code{split}/\code{match} 覆盖已有子数组时同步清掉旧后代。编码阶段用 \code{WS\_MEMCHECK=2}/\code{WS\_ARC=1} 检查发现并修复了一处链式读取泄漏：表达式解析 \code{a[i][j]} 时申请的新基名替换了原名字符串却未释放；修复后所有嵌套数组工作负载均为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, ... 0 bad, 0 cyclic}。
+
+验证方面：与 GNU awk 5.4.1 做多组差分，全部输出与退出码一致，覆盖多层嵌套、\code{a[i][j]} 与 \code{a[i,j]} 独立存放、动态与算术下标、\code{length(a)}/\code{length(a[i])}、\code{in}、\code{for (k in a[i])}、\code{delete} 元素/子数组/整表后重建、函数递归与子数组按引用修改/清空、\code{split} 与 \code{match} 写入及覆盖子数组、\code{getline a["x"]["y"]} 从文件/管道/主输入读取；\code{scripts/verify.ps1} 新增 1.3.11 回归块（含嵌套数组基础、深层删除、split/match、函数子数组与 getline 目标），\code{scripts/verify.ps1 -NoBuild} 全部通过（\code{man --verify} 160 条、\code{winshelld --selftest} 6/6）。\code{man awk}、README、第 12、14 章与 \file{scripts/verify.ps1} 同步更新；版本统一升为 1.3.11 / 1.3.11.0，安装包与说明书重建并核对体积与摘要。仍然不支持的 \code{awk} 扩展是 \code{|} 与 \code{\&} 协进程。
+
 % ================================================================ 第 7 章

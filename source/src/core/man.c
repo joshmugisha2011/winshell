@@ -347,7 +347,10 @@ static const ws_doc g_docs[] = {
  "  ENVIRON     进程环境变量数组，键名统一大写（如 ENVIRON[\"PATH\"]）\n"
  "  print/printf、赋值与 +=/-=/*=//=、++/--、三元 ?:、if/else、while、next/nextfile/exit\n"
  "  /正则/、~、!~、&&、||、!、比较与四则运算\n"
- "  数组：count[$1]++、for (k in a)、delete a[k]、length(a)，支持 C 风格 for\n"
+ "  数组：count[$1]++、for (k in a)、delete a[k]、length(a)，支持 C 风格 for；\n"
+ "  真嵌套数组 a[i][j]（可多层）：a[i][j]=v、a[i][j]++、length(a[i])、\n"
+ "    for (k in a[i])、(k in a[i])、delete a[i]/a[i][j] 都可用，并与经典\n"
+ "    a[i,j] 分开存放；子数组可传给函数形参、split/match 第三参数与 getline 目标\n"
  "  sub/gsub 替换、split(s,a,sep) 切分（省略 sep 用 FS），$0..$NF 可作左值\n"
  "  getline 主输入、getline var、getline < 文件、getline var < 文件、\n"
  "    cmd | getline [var]；成功/EOF/出错返回 1/0/-1，文件出错置 ERRNO\n"
@@ -367,8 +370,7 @@ static const ws_doc g_docs[] = {
  "结束输入）；文件打不开时以状态 2 终止且不执行 END。\n"
  "整数 print 用十进制（如 1250025000 不写成 1.25002e+09），非整数用 %.6g。\n"
  "管道子命令与 system() 由当前 winshell -c 执行，可直接调用内建命令与 applet。\n"
- "仍不支持：|& 协进程，以及真正的嵌套数组 a[i][j]（经典 a[i,j]/SUBSEP\n"
- "多维下标已可用）。可空正则 RS（如 a*）会忽略零长匹配，只按非空匹配切分。",
+ "仍不支持：|& 协进程。可空正则 RS（如 a*）会忽略零长匹配，只按非空匹配切分。",
  "grep(1) sed(1) cut(1) sort(1)"},
 
 {"sed", "流编辑器",

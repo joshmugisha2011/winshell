@@ -393,6 +393,51 @@ static aval *awk_array_slot(const char *name, const char *key, int create) {
     return &a->items[a->count++].v;
 }
 
+static void awk_array_free_slot(aarray *a);
+
+/* 嵌套数组 a[i][j] 的内部表示：子数组在外层数组表里用带长度的内部名
+ * <parent>\x1d<key_len>:<key> 存放，父数组同时保留一个占位元素，使
+ * length(a)、for (k in a) 与 (i in a) 都能看到子数组本身。 */
+static char *awk_child_array_name(const char *parent, const char *key, int create) {
+    const char *base = awk_alias_resolve(parent);
+    size_t kl = strlen(key ? key : "");
+    char lenbuf[32];
+    snprintf(lenbuf, sizeof(lenbuf), "%zu", kl);
+    size_t need = strlen(base) + 1 + strlen(lenbuf) + 1 + kl + 1;
+    char *out = (char *)xmalloc(need);
+    snprintf(out, need, "%s\x1d%s:%s", base, lenbuf, key ? key : "");
+    if (create) {
+        if (!awk_array_slot(base, key ? key : "", 0)) awk_array_slot(base, key ? key : "", 1);
+        (void)awk_array(out, 1);
+    }
+    return out;
+}
+
+/* 删除 root 及其所有嵌套子数组；root 是内部名，子数组名以 root+\x1d 开头。 */
+static void awk_remove_subarrays(const char *root) {
+    size_t rl = strlen(root);
+    for (size_t i = g_narrays; i-- > 0;) {
+        char *nm = g_arrays[i].name;
+        if (strcmp(nm, root) == 0 || (strncmp(nm, root, rl) == 0 && nm[rl] == '\x1d')) {
+            aarray dead = g_arrays[i];
+            g_arrays[i] = g_arrays[--g_narrays];
+            awk_array_free_slot(&dead);
+        }
+    }
+}
+
+static void awk_remove_descendant_arrays(const char *root) {
+    size_t rl = strlen(root);
+    for (size_t i = g_narrays; i-- > 0;) {
+        char *nm = g_arrays[i].name;
+        if (strncmp(nm, root, rl) == 0 && nm[rl] == '\x1d') {
+            aarray dead = g_arrays[i];
+            g_arrays[i] = g_arrays[--g_narrays];
+            awk_array_free_slot(&dead);
+        }
+    }
+}
+
 /* --------------------------------------------------------------- lexer/expr */
 
 typedef struct {
@@ -418,7 +463,14 @@ static int atake(aparse *ps, const char *op) {
 static aval aexpr(aparse *ps, int minprec);
 static void aexec_block(const char *body);
 static char *trim_dup(const char *s, size_t n);
-static void lvalue_set(const char *name, const char *keytext, aval v);
+static char *scan_bracket_key(const char **pp);
+static char *eval_key_text(const char *keytext);
+static char *parse_array_ref_ps(aparse *ps, int create);
+static char *array_name_from_chain(const char *base, const char *const *keys, size_t nkeys, int create);
+static int lvalue_resolve_chain(const char *base, const char *const *keys, size_t nkeys,
+                                char **arr_out, char **key_out, int create);
+static aval lvalue_get_chain(const char *name, const char *const *keys, size_t nkeys);
+static void lvalue_set_chain(const char *name, const char *const *keys, size_t nkeys, aval v);
 static aval call_user_func(afunc *fn, aparse *ps);
 
 /* ------------------------------------------------------------ streams/io */
@@ -1407,16 +1459,27 @@ static int awk_substitute(const char *pat, const char *rep, char **target, int g
 }
 
 static int awk_array_delete(const char *name, const char *key) {
-    aarray *a = awk_array(name, 0);
-    if (!a) return 0;
     if (!key) {
+        char *canon = xstrdup(awk_alias_resolve(name));
+        awk_remove_descendant_arrays(canon);
+        aarray *a = awk_array(canon, 0);
+        if (!a) {
+            xfree(canon);
+            return 0;
+        }
         for (size_t i = 0; i < a->count; i++) {
             xfree(a->items[i].key);
             aval_free(&a->items[i].v);
         }
         a->count = 0;
+        xfree(canon);
         return 1;
     }
+    char *child = awk_child_array_name(name, key, 0);
+    awk_remove_subarrays(child);
+    xfree(child);
+    aarray *a = awk_array(name, 0);
+    if (!a) return 0;
     for (size_t i = 0; i < a->count; i++) {
         if (strcmp(a->items[i].key, key) == 0) {
             xfree(a->items[i].key);
@@ -1488,55 +1551,45 @@ static int awk_split_into(const char *src, const char *fs, const char *arrname) 
 }
 
 /* getline 的可选左值：变量名或数组元素 name[keytext]（key 延后到求值时再算）。 */
-static void getline_parse_target(aparse *ps, char **var_out, char **key_out) {
+static void getline_parse_target(aparse *ps, char **var_out, strvec *keys_out) {
     *var_out = NULL;
-    *key_out = NULL;
     askip(ps);
     if (!is_ident_start((unsigned char)*ps->p)) return;
     const char *st = ps->p;
     while (is_ident_char((unsigned char)*ps->p)) ps->p++;
     *var_out = xstrndup(st, (size_t)(ps->p - st));
     askip(ps);
-    if (*ps->p == '[') {
-        ps->p++;
-        const char *ks = ps->p;
-        int depth = 1, quote = 0;
-        for (; *ps->p; ps->p++) {
-            if (quote) {
-                if (*ps->p == '\\' && ps->p[1]) ps->p++;
-                else if (*ps->p == '"') quote = 0;
-                continue;
-            }
-            if (*ps->p == '"') quote = 1;
-            else if (*ps->p == '[') depth++;
-            else if (*ps->p == ']' && --depth == 0) break;
-        }
-        *key_out = trim_dup(ks, (size_t)(ps->p - ks));
-        if (*ps->p == ']') ps->p++;
+    while (*ps->p == '[') {
+        char *one = scan_bracket_key(&ps->p);
+        if (!one) break;
+        sv_push_own(keys_out, one);
+        askip(ps);
     }
 }
 
 /* 把 getline 读到的行写入目标：无左值则替换 $0 并重切字段，有左值则只写变量/数组元素。 */
-static void getline_assign(const char *var, const char *key, const char *line) {
+static void getline_assign(const char *var, const char *const *keys, size_t nkeys, const char *line) {
     if (!var) {
         xfree(g_record);
         g_record = xstrdup(line ? line : "");
         split_record(awk_get_var_text("FS"));
     } else {
-        lvalue_set(var, key, aval_str(line ? line : ""));
+        lvalue_set_chain(var, keys, nkeys, aval_str(line ? line : ""));
     }
 }
 
 static aval getline_from_main(aparse *ps) {
-    char *var = NULL, *key = NULL;
-    getline_parse_target(ps, &var, &key);
+    char *var = NULL;
+    strvec keys;
+    sv_init(&keys);
+    getline_parse_target(ps, &var, &keys);
     strbuf line;
     sb_init(&line);
     int rr = main_read_line(&line);
     if (rr == 1) {
         g_nr++;
         g_fnr++;
-        getline_assign(var, key, sb_cstr(&line));
+        getline_assign(var, (const char *const *)keys.items, keys.count, sb_cstr(&line));
     } else if (rr < 0) {
         g_fatal = 1;
         g_exit_code = 2;
@@ -1544,7 +1597,7 @@ static aval getline_from_main(aparse *ps) {
     }
     sb_free(&line);
     xfree(var);
-    xfree(key);
+    sv_free(&keys);
     return aval_num(rr < 0 ? -1 : rr);
 }
 
@@ -1552,9 +1605,7 @@ static aval getline_from_main(aparse *ps) {
 static aval awk_getline_primary(aparse *ps) {
     askip(ps);
     if (*ps->p == '<' && ps->p[1] != '=') {
-        char *var = NULL, *key = NULL;
-        /* 行首是 < 时没有左值；先读文件再看有无左值会混淆，因此这里先解析目标：
-           getline var < file 在 a_primary 的 ident 分支中由这个函数统一处理。 */
+        /* 行首是 < 时没有左值；这里没有目标可写，只读文件。 */
         ps->p++;
         aval fv = aexpr(ps, 4);
         char *file = aval_to_str(&fv);
@@ -1562,18 +1613,18 @@ static aval awk_getline_primary(aparse *ps) {
         strbuf line;
         sb_init(&line);
         int rr = awk_read_file_line(file, &line);
-        if (rr == 1) getline_assign(var, key, sb_cstr(&line));
+        if (rr == 1) getline_assign(NULL, NULL, 0, sb_cstr(&line));
         else if (rr < 0) awk_set_errno_var();
         sb_free(&line);
-        xfree(var);
-        xfree(key);
         xfree(file);
         return aval_num(rr < 0 ? -1 : rr);
     }
     /* getline var < file：先看可选左值，再判断是否跟 < 文件重定向。 */
     const char *save = ps->p;
-    char *var = NULL, *key = NULL;
-    getline_parse_target(ps, &var, &key);
+    char *var = NULL;
+    strvec keys;
+    sv_init(&keys);
+    getline_parse_target(ps, &var, &keys);
     askip(ps);
     if (*ps->p == '<' && ps->p[1] != '=') {
         ps->p++;
@@ -1583,11 +1634,11 @@ static aval awk_getline_primary(aparse *ps) {
         strbuf line;
         sb_init(&line);
         int rr = awk_read_file_line(file, &line);
-        if (rr == 1) getline_assign(var, key, sb_cstr(&line));
+        if (rr == 1) getline_assign(var, (const char *const *)keys.items, keys.count, sb_cstr(&line));
         else if (rr < 0) awk_set_errno_var();
         sb_free(&line);
         xfree(var);
-        xfree(key);
+        sv_free(&keys);
         xfree(file);
         return aval_num(rr < 0 ? -1 : rr);
     }
@@ -1600,7 +1651,7 @@ static aval awk_getline_primary(aparse *ps) {
         if (rr == 1) {
             g_nr++;
             g_fnr++;
-            getline_assign(var, key, sb_cstr(&line));
+            getline_assign(var, (const char *const *)keys.items, keys.count, sb_cstr(&line));
         } else if (rr < 0) {
             g_fatal = 1;
             g_exit_code = 2;
@@ -1608,26 +1659,28 @@ static aval awk_getline_primary(aparse *ps) {
         }
         sb_free(&line);
         xfree(var);
-        xfree(key);
+        sv_free(&keys);
         return aval_num(rr < 0 ? -1 : rr);
     }
-    xfree(key);
+    sv_free(&keys);
     return getline_from_main(ps);
 }
 
 /* cmd | getline [var]，ps 指向 getline 关键字之后。 */
 static aval awk_getline_from_cmd(const char *cmd, aparse *ps) {
-    char *var = NULL, *key = NULL;
-    getline_parse_target(ps, &var, &key);
+    char *var = NULL;
+    strvec keys;
+    sv_init(&keys);
+    getline_parse_target(ps, &var, &keys);
     strbuf line;
     sb_init(&line);
     int st = 0;
     int rr = awk_read_pipe_line(cmd, &line, &st);
-    if (rr == 1) getline_assign(var, key, sb_cstr(&line));
+    if (rr == 1) getline_assign(var, (const char *const *)keys.items, keys.count, sb_cstr(&line));
     else if (rr < 0) awk_set_errno_var();
     sb_free(&line);
     xfree(var);
-    xfree(key);
+    sv_free(&keys);
     return aval_num(rr < 0 ? -1 : rr);
 }
 
@@ -1706,14 +1759,8 @@ static aval call_builtin(const char *name, aparse *ps) {
         char *pat = awk_pattern_arg(ps);
         char *arrname = NULL;
         if (atake(ps, ",")) {
-            askip(ps);
-            if (!is_ident_start((unsigned char)*ps->p)) {
-                g_syntax_error = 1;
-            } else {
-                const char *st = ps->p;
-                while (is_ident_char((unsigned char)*ps->p)) ps->p++;
-                arrname = xstrndup(st, (size_t)(ps->p - st));
-            }
+            arrname = parse_array_ref_ps(ps, 1);
+            if (!arrname) g_syntax_error = 1;
         }
         askip(ps);
         atake(ps, ")");
@@ -1796,13 +1843,10 @@ static aval call_builtin(const char *name, aparse *ps) {
     }
     if (strcmp(name, "length") == 0) {
         if (atake(ps, ")")) return aval_num((double)strlen(g_record ? g_record : ""));
-        /* length(数组)：awk 返回数组元素个数 */
+        /* length(数组) / length(a[i]...)：若引用指向真实数组，返回元素个数 */
         const char *save = ps->p;
-        askip(ps);
-        if (is_ident_start((unsigned char)*ps->p)) {
-            const char *st = ps->p;
-            while (is_ident_char((unsigned char)*ps->p)) ps->p++;
-            char *an = xstrndup(st, (size_t)(ps->p - st));
+        char *an = parse_array_ref_ps(ps, 0);
+        if (an) {
             askip(ps);
             if (atake(ps, ")")) {
                 aarray *arr = awk_array(an, 0);
@@ -1813,10 +1857,8 @@ static aval call_builtin(const char *name, aparse *ps) {
                 }
             }
             xfree(an);
-            ps->p = save;
-        } else {
-            ps->p = save;
         }
+        ps->p = save;
         aval a = aexpr(ps, 0);
         char *s = aval_to_str(&a);
         double n = (double)strlen(s);
@@ -1906,11 +1948,8 @@ static aval call_builtin(const char *name, aparse *ps) {
     if (strcmp(name, "split") == 0) {
         aval sv = aexpr(ps, 0);
         atake(ps, ",");
-        askip(ps);
-        const char *st = ps->p;
-        if (is_ident_start((unsigned char)*ps->p))
-            while (is_ident_char((unsigned char)*ps->p)) ps->p++;
-        char *an = xstrndup(st, (size_t)(ps->p - st));
+        char *an = parse_array_ref_ps(ps, 1);
+        if (!an) an = xstrdup("");
         askip(ps);
         char *sep = NULL;
         if (atake(ps, ",")) {
@@ -2111,29 +2150,48 @@ static aval a_primary(aparse *ps, alval *lv) {
             if (uf && !is_builtin) v = call_user_func(uf, ps);
             else v = call_builtin(name, ps);
         } else if (*ps->p == '[') {
-            ps->p++;
-            strbuf kb;
-            sb_init(&kb);
-            int cnt = 0;
+            char *cur = xstrdup(awk_alias_resolve(name));
+            char *key = NULL;
             for (;;) {
-                aval keyv = aexpr(ps, 0);
-                char *ks = aval_to_str(&keyv);
-                aval_free(&keyv);
-                awk_key_add(&kb, &cnt, ks);
-                xfree(ks);
+                ps->p++; /* 跳过 '[' */
+                strbuf kb;
+                sb_init(&kb);
+                int cnt = 0;
+                for (;;) {
+                    aval keyv = aexpr(ps, 0);
+                    char *ks = aval_to_str(&keyv);
+                    aval_free(&keyv);
+                    awk_key_add(&kb, &cnt, ks);
+                    xfree(ks);
+                    askip(ps);
+                    if (atake(ps, ",")) continue;
+                    break;
+                }
+                atake(ps, "]");
+                key = xstrdup(sb_cstr(&kb));
+                sb_free(&kb);
                 askip(ps);
-                if (atake(ps, ",")) continue;
+                if (*ps->p == '[') {
+                    char *child = awk_child_array_name(cur, key, 1);
+                    xfree(key);
+                    key = NULL;
+                    xfree(cur);
+                    cur = child;
+                    continue;
+                }
                 break;
             }
-            atake(ps, "]");
-            char *key = xstrdup(sb_cstr(&kb));
-            sb_free(&kb);
             /* 与 gawk 一致：读取不存在的数组元素会创建空元素，之后 `in`/length 可见。 */
-            aval *slot = awk_array_slot(name, key, 1);
+            aval *slot = awk_array_slot(cur, key, 1);
             v = slot ? aval_copy(slot) : aval_str("");
             lv->kind = ALV_ARRAY;
-            lv->name = name; /* 转移所有权 */
+            lv->name = cur; /* 转移所有权 */
             lv->key = key;
+            cur = NULL;
+            key = NULL;
+            xfree(cur);
+            xfree(key);
+            xfree(name);
             name = NULL;
         } else {
             v = awk_get_var(name);
@@ -2224,10 +2282,8 @@ static aval aexpr(aparse *ps, int minprec) {
         if (minprec <= 3 && strncmp(ps->p, "in", 2) == 0 && !is_ident_char((unsigned char)ps->p[2])) {
             ps->p += 2;
             askip(ps);
-            const char *as = ps->p;
-            if (is_ident_start((unsigned char)*ps->p)) {
-                while (is_ident_char((unsigned char)*ps->p)) ps->p++;
-                char *an = xstrndup(as, (size_t)(ps->p - as));
+            char *an = parse_array_ref_ps(ps, 0);
+            if (an) {
                 char *key = aval_to_str(&left);
                 int exists = awk_array_slot(an, key, 0) != NULL;
                 xfree(an);
@@ -2816,8 +2872,34 @@ static void awk_do_print(const char *rest, int newline) {
     xfree(r.target);
 }
 
-static int valid_lvalue(const char *s, char **name, char **key) {
-    *name = *key = NULL;
+/* 从 '[' 开始扫描一个完整下标组，返回括号内原文；支持引号与嵌套方括号。 */
+static char *scan_bracket_key(const char **pp) {
+    const char *p = *pp;
+    if (*p != '[') return NULL;
+    p++;
+    const char *start = p;
+    int depth = 1, quote = 0;
+    for (; *p; p++) {
+        if (quote) {
+            if (*p == '\\' && p[1]) p++;
+            else if (*p == '"') quote = 0;
+            continue;
+        }
+        if (*p == '"') { quote = 1; continue; }
+        if (*p == '[') depth++;
+        else if (*p == ']' && --depth == 0) break;
+    }
+    if (*p != ']') {
+        g_syntax_error = 1;
+        return NULL;
+    }
+    char *key = trim_dup(start, (size_t)(p - start));
+    *pp = p + 1;
+    return key;
+}
+
+static int valid_lvalue(const char *s, char **name, strvec *keys) {
+    *name = NULL;
     const char *p = s;
     while (*p && isspace((unsigned char)*p)) p++;
     if (*p == '$') {
@@ -2842,16 +2924,20 @@ static int valid_lvalue(const char *s, char **name, char **key) {
     while (is_ident_char((unsigned char)*p)) p++;
     *name = xstrndup(st, (size_t)(p - st));
     while (*p && isspace((unsigned char)*p)) p++;
-    if (*p == '[') {
-        p++;
-        const char *ks = p;
-        int depth = 1;
-        while (*p && depth) {
-            if (*p == '[') depth++;
-            else if (*p == ']') depth--;
-            if (depth) p++;
+    while (*p == '[') {
+        char *one = scan_bracket_key(&p);
+        if (!one) {
+            xfree(*name);
+            *name = NULL;
+            return 0;
         }
-        *key = trim_dup(ks, (size_t)(p - ks));
+        sv_push_own(keys, one);
+        while (*p && isspace((unsigned char)*p)) p++;
+    }
+    if (*p) {
+        xfree(*name);
+        *name = NULL;
+        return 0;
     }
     return 1;
 }
@@ -2880,17 +2966,83 @@ static char *eval_key_text(const char *keytext) {
     return out;
 }
 
-static aval lvalue_get(const char *name, const char *keytext) {
-    if (name[0] == '$') return field_value(atoi(name + 1));
-    if (keytext) {
-        char *ks = eval_key_text(keytext);
-        aval *slot = awk_array_slot(name, ks, 1);
-        /* 不存在的数组元素是未初始化值：作字符串为空，作数字为 0。 */
-        aval v = slot ? aval_copy(slot) : aval_str("");
-        xfree(ks);
-        return v;
+/* 把 base[key0][key1]... 解析成内部数组名。nkeys==0 时返回规范化的基名。 */
+static char *array_name_from_chain(const char *base, const char *const *keys, size_t nkeys, int create) {
+    char *cur = xstrdup(awk_alias_resolve(base));
+    for (size_t i = 0; i < nkeys; i++) {
+        char *k = eval_key_text(keys[i]);
+        char *next = awk_child_array_name(cur, k, create);
+        xfree(k);
+        xfree(cur);
+        cur = next;
     }
-    return awk_get_var(name);
+    return cur;
+}
+
+/* 解析数组元素 lvalue：前 nkeys-1 个下标选择子数组，最后一个下标是元素键。
+   返回 1 表示确有下标，0 表示纯变量名。 */
+static int lvalue_resolve_chain(const char *base, const char *const *keys, size_t nkeys,
+                                char **arr_out, char **key_out, int create) {
+    *arr_out = NULL;
+    *key_out = NULL;
+    if (nkeys == 0) return 0;
+    char *cur = xstrdup(awk_alias_resolve(base));
+    for (size_t i = 0; i < nkeys; i++) {
+        char *k = eval_key_text(keys[i]);
+        if (i + 1 == nkeys) {
+            *arr_out = cur;
+            *key_out = k;
+            return 1;
+        }
+        char *next = awk_child_array_name(cur, k, create);
+        xfree(k);
+        xfree(cur);
+        cur = next;
+    }
+    xfree(cur);
+    return 0;
+}
+
+/* 从表达式流解析数组引用 a[i][j]...（把每个下标都当作子数组层级），
+   返回规范化后的内部数组名；失败时恢复流位置并返回 NULL。 */
+static char *parse_array_ref_ps(aparse *ps, int create) {
+    askip(ps);
+    const char *save = ps->p;
+    if (!is_ident_start((unsigned char)*ps->p)) return NULL;
+    const char *st = ps->p;
+    while (is_ident_char((unsigned char)*ps->p)) ps->p++;
+    char *base = xstrndup(st, (size_t)(ps->p - st));
+    char *cur = xstrdup(awk_alias_resolve(base));
+    xfree(base);
+    askip(ps);
+    while (*ps->p == '[') {
+        char *kt = scan_bracket_key(&ps->p);
+        if (!kt) {
+            xfree(cur);
+            ps->p = save;
+            return NULL;
+        }
+        char *key = eval_key_text(kt);
+        xfree(kt);
+        char *next = awk_child_array_name(cur, key, create);
+        xfree(key);
+        xfree(cur);
+        cur = next;
+        askip(ps);
+    }
+    return cur;
+}
+
+static aval lvalue_get_chain(const char *name, const char *const *keys, size_t nkeys) {
+    if (name[0] == '$') return field_value(atoi(name + 1));
+    char *arr = NULL, *key = NULL;
+    if (!lvalue_resolve_chain(name, keys, nkeys, &arr, &key, 1)) return awk_get_var(name);
+    aval *slot = awk_array_slot(arr, key, 1);
+    /* 不存在的数组元素是未初始化值：作字符串为空，作数字为 0。 */
+    aval v = slot ? aval_copy(slot) : aval_str("");
+    xfree(arr);
+    xfree(key);
+    return v;
 }
 
 static void awk_rebuild_record(void) {
@@ -2926,7 +3078,7 @@ static void awk_set_field(int n, const char *val) {
     awk_rebuild_record();
 }
 
-static void lvalue_set(const char *name, const char *keytext, aval v) {
+static void lvalue_set_chain(const char *name, const char *const *keys, size_t nkeys, aval v) {
     if (name[0] == '$') {
         char *s = aval_to_str(&v);
         awk_set_field(atoi(name + 1), s);
@@ -2934,15 +3086,20 @@ static void lvalue_set(const char *name, const char *keytext, aval v) {
         aval_free(&v);
         return;
     }
-    if (keytext) {
-        char *ks = eval_key_text(keytext);
-        aval *slot = awk_array_slot(name, ks, 1);
+    char *arr = NULL, *key = NULL;
+    if (!lvalue_resolve_chain(name, keys, nkeys, &arr, &key, 1)) {
+        awk_set_var(name, v);
+        return;
+    }
+    aval *slot = awk_array_slot(arr, key, 1);
+    if (slot) {
         aval_free(slot);
         *slot = v;
-        xfree(ks);
     } else {
-        awk_set_var(name, v);
+        aval_free(&v);
     }
+    xfree(arr);
+    xfree(key);
 }
 
 /* 抓取调用括号内的实参原文（顶层逗号分隔），字符串与嵌套括号里的逗号不拆。 */
@@ -3060,7 +3217,37 @@ static aval call_user_func(afunc *fn, aparse *ps) {
         const char *q = raw;
         while (*q && isspace((unsigned char)*q)) q++;
         char *alias_target = NULL;
-        if (is_ident_start((unsigned char)*q)) {
+        /* a[i] / a[i][j] 作为数组实参：若它已经是一个子数组，或者尚未存在
+           任何同位置的标量元素，就按数组引用传给函数形参。 */
+        {
+            char *base = NULL;
+            strvec keys;
+            sv_init(&keys);
+            if (valid_lvalue(raw, &base, &keys) && keys.count > 0) {
+                char *an = array_name_from_chain(base, (const char *const *)keys.items, keys.count, 0);
+                if (awk_array(an, 0)) {
+                    alias_target = an;
+                } else {
+                    char *arr = NULL, *key = NULL;
+                    int has_scalar = 0;
+                    if (lvalue_resolve_chain(base, (const char *const *)keys.items, keys.count,
+                                             &arr, &key, 0))
+                        has_scalar = awk_array_slot(arr, key, 0) != NULL;
+                    xfree(arr);
+                    xfree(key);
+                    if (!has_scalar) {
+                        xfree(an);
+                        alias_target = array_name_from_chain(base, (const char *const *)keys.items,
+                                                             keys.count, 1);
+                    } else {
+                        xfree(an);
+                    }
+                }
+            }
+            xfree(base);
+            sv_free(&keys);
+        }
+        if (!alias_target && is_ident_start((unsigned char)*q)) {
             const char *st = q;
             while (is_ident_char((unsigned char)*q)) q++;
             const char *e = q;
@@ -3202,28 +3389,31 @@ static void aexec_stmt(const char *stmt) {
         while (is_ident_char((unsigned char)*q)) q++;
         char *an = xstrndup(ns, (size_t)(q - ns));
         while (*q && isspace((unsigned char)*q)) q++;
-        if (*q == '[') {
-            q++;
-            const char *ks = q;
-            int depth = 1, quote = 0;
-            for (; *q; q++) {
-                if (quote) {
-                    if (*q == '\\' && q[1]) q++;
-                    else if (*q == '"') quote = 0;
-                    continue;
-                }
-                if (*q == '"') quote = 1;
-                else if (*q == '[') depth++;
-                else if (*q == ']' && --depth == 0) break;
-            }
-            char *keytext = trim_dup(ks, (size_t)(q - ks));
-            char *key = eval_key_text(keytext);
-            xfree(keytext);
-            awk_array_delete(an, key);
-            xfree(key);
-        } else {
-            awk_array_delete(an, NULL); /* delete arr：清空整个数组 */
+        strvec keys;
+        sv_init(&keys);
+        while (*q == '[') {
+            char *one = scan_bracket_key(&q);
+            if (!one) break;
+            sv_push_own(&keys, one);
+            while (*q && isspace((unsigned char)*q)) q++;
         }
+        if (keys.count == 0) {
+            awk_array_delete(an, NULL); /* delete arr：清空整个数组 */
+        } else {
+            char *cur = xstrdup(awk_alias_resolve(an));
+            for (size_t i = 0; i + 1 < keys.count; i++) {
+                char *k = eval_key_text(keys.items[i]);
+                char *next = awk_child_array_name(cur, k, 1);
+                xfree(k);
+                xfree(cur);
+                cur = next;
+            }
+            char *key = eval_key_text(keys.items[keys.count - 1]);
+            awk_array_delete(cur, key);
+            xfree(key);
+            xfree(cur);
+        }
+        sv_free(&keys);
         xfree(an);
         return;
     }
@@ -3322,29 +3512,49 @@ static void aexec_stmt(const char *stmt) {
         size_t blen = strlen(body);
         char *body_s = trim_dup(body, blen);
 
-        /* `for (k in arr)`：遍历关联数组的键 */
+        /* `for (k in arr)` 与 `for (k in a[i]...)`：遍历关联数组或子数组的键 */
         const char *inp = find_top(head, ' ');
         int is_in = 0;
         if (!strchr(head, ';')) {
-            char *h = xstrdup(head);
-            char *save = NULL;
-            char *w1 = ws_strtok(h, " \t", &save);
-            char *w2 = ws_strtok(NULL, " \t", &save);
-            char *w3 = ws_strtok(NULL, " \t", &save);
-            if (w1 && w2 && w3 && strcmp(w2, "in") == 0) {
-                aarray *a = awk_array(w3, 0);
-                if (a) {
-                    is_in = 1;
-                    for (size_t k = 0; k < a->count && !g_exit; k++) {
-                        awk_set_var(w1, aval_str(a->items[k].key));
-                        aexec_single(body_s);
-                        if (g_break) { g_break = 0; break; }
-                        if (g_continue) g_continue = 0;
-                        if (g_next || g_nextfile || g_exit || g_return || g_fatal) break;
+            const char *hp = head;
+            while (*hp && isspace((unsigned char)*hp)) hp++;
+            if (is_ident_start((unsigned char)*hp)) {
+                const char *vs = hp;
+                while (is_ident_char((unsigned char)*hp)) hp++;
+                char *var = xstrndup(vs, (size_t)(hp - vs));
+                while (*hp && isspace((unsigned char)*hp)) hp++;
+                if (strncmp(hp, "in", 2) == 0 && !is_ident_char((unsigned char)hp[2])) {
+                    hp += 2;
+                    while (*hp && isspace((unsigned char)*hp)) hp++;
+                    char *rest = trim_dup(hp, strlen(hp));
+                    char *base = NULL;
+                    strvec keys;
+                    sv_init(&keys);
+                    if (*rest && valid_lvalue(rest, &base, &keys)) {
+                        is_in = 1;
+                        char *arrname = array_name_from_chain(base, (const char *const *)keys.items, keys.count, 1);
+                        aarray *a = awk_array(arrname, 0);
+                        if (a) {
+                            strvec iter;
+                            sv_init(&iter);
+                            for (size_t k = 0; k < a->count; k++) sv_push_own(&iter, xstrdup(a->items[k].key));
+                            for (size_t k = 0; k < iter.count && !g_exit; k++) {
+                                awk_set_var(var, aval_str(iter.items[k]));
+                                aexec_single(body_s);
+                                if (g_break) { g_break = 0; break; }
+                                if (g_continue) g_continue = 0;
+                                if (g_next || g_nextfile || g_exit || g_return || g_fatal) break;
+                            }
+                            sv_free(&iter);
+                        }
+                        xfree(arrname);
                     }
+                    xfree(base);
+                    sv_free(&keys);
+                    xfree(rest);
                 }
+                xfree(var);
             }
-            xfree(h);
         }
         if (!is_in) {
             /* C 风格：init; cond; incr */
@@ -3404,9 +3614,13 @@ static void aexec_stmt(const char *stmt) {
     }
     if (as) {
         char *lhs = trim_dup(p, (size_t)(as - p));
-        char *name = NULL, *key = NULL;
-        if (!valid_lvalue(lhs, &name, &key)) {
+        char *name = NULL;
+        strvec keys;
+        sv_init(&keys);
+        if (!valid_lvalue(lhs, &name, &keys)) {
             xfree(lhs);
+            xfree(name);
+            sv_free(&keys);
             return;
         }
         xfree(lhs);
@@ -3414,37 +3628,39 @@ static void aexec_stmt(const char *stmt) {
         aparse ps = {rhs};
         aval rv = aexpr(&ps, 0);
         if (aoplen == 1) {
-            lvalue_set(name, key, rv);
+            lvalue_set_chain(name, (const char *const *)keys.items, keys.count, rv);
             xfree(name);
-            xfree(key);
+            sv_free(&keys);
             return;
         }
-        aval old = lvalue_get(name, key);
+        aval old = lvalue_get_chain(name, (const char *const *)keys.items, keys.count);
         char op = as[0];
         double a = aval_to_num(&old), b = aval_to_num(&rv);
         double r = (op == '+') ? a + b : (op == '-') ? a - b : (op == '*') ? a * b
                  : (op == '/') ? (b == 0 ? 0 : a / b) : (b == 0 ? 0 : fmod(a, b));
         aval_free(&old);
         aval_free(&rv);
-        lvalue_set(name, key, aval_num(r));
+        lvalue_set_chain(name, (const char *const *)keys.items, keys.count, aval_num(r));
         xfree(name);
-        xfree(key);
+        sv_free(&keys);
         return;
     }
 
-    /* 后缀 ++/--：count[$1]++、i++ */
+    /* 后缀 ++/--：count[$1]++、i++、a[i][j]++ */
     size_t slen = strlen(p);
     if (slen > 2 && p[slen - 2] == '+' && p[slen - 1] == '+') {
         char *lhs = trim_dup(p, slen - 2);
-        char *name = NULL, *key = NULL;
-        if (valid_lvalue(lhs, &name, &key)) {
-            aval old = lvalue_get(name, key);
+        char *name = NULL;
+        strvec keys;
+        sv_init(&keys);
+        if (valid_lvalue(lhs, &name, &keys)) {
+            aval old = lvalue_get_chain(name, (const char *const *)keys.items, keys.count);
             double v = aval_to_num(&old) + 1;
             aval_free(&old);
-            lvalue_set(name, key, aval_num(v));
+            lvalue_set_chain(name, (const char *const *)keys.items, keys.count, aval_num(v));
         }
         xfree(name);
-        xfree(key);
+        sv_free(&keys);
         xfree(lhs);
         return;
     }

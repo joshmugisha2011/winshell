@@ -284,6 +284,26 @@ if ($LASTEXITCODE -ne 0 -or ([regex]::Matches($envOverride, '(?m)^FOO=')).Count 
     throw "env assignment did not override exported variable once: $envOverride"
 }
 
+Write-Host '[verify] awk nested arrays and getline targets (1.3.11)' -ForegroundColor Cyan
+$awkNestedProg = 'BEGIN { a["x"]["y"] = 1; a["x"]["z"] = 2; print a["x"]["y"], a["x"]["z"], length(a), length(a["x"]); a["x"]["y"] += 4; print a["x"]["y"]; delete a["x"]["y"]; print ("y" in a["x"]), length(a["x"]); t[1][2][3] = "d"; print t[1][2][3], length(t[1][2]); delete t[1][2][3]; print length(t[1][2]); split("p q", a["s"]); match("ab12", /([a-z]+)([0-9]+)/, a["m"]); print length(a["s"]), a["s"][2], a["m"][1], a["m"][2], length(a["m"]); c["k"]["n"] = 1; bump(c["k"]); print c["k"]["n"], c["k"]["z"]; } function bump(arr) { arr["n"] = 42; arr["z"] = "ok"; }'
+$awkNestedOut = (& $shell -c "awk '$awkNestedProg'" 2>&1 | Out-String).Trim()
+$awkNestedExpected = @('1 2 1 2','5','0 1','d 1','0','2 q ab 12 9','42 ok') -join "`n"
+if ($LASTEXITCODE -ne 0 -or ($awkNestedOut -replace "`r`n", "`n") -ne $awkNestedExpected) {
+    throw "awk nested array regression failed: exit=$LASTEXITCODE output=$awkNestedOut"
+}
+$awkNestedFile = Join-Path $env:TEMP ('winshell_awk_nested_' + [guid]::NewGuid().ToString('N') + '.txt')
+try {
+    [IO.File]::WriteAllText($awkNestedFile, "nested-line`n", (New-Object Text.UTF8Encoding($false)))
+    $awkNestedPath = $awkNestedFile -replace '\\', '/'
+    $awkGetProg = 'BEGIN { getline a["x"]["y"] < "' + $awkNestedPath + '"; print a["x"]["y"], length(a["x"]); close("' + $awkNestedPath + '") }'
+    $awkGetOut = (& $shell -c "awk '$awkGetProg'" 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $awkGetOut -ne 'nested-line 1') {
+        throw "awk nested getline regression failed: exit=$LASTEXITCODE output=$awkGetOut"
+    }
+} finally {
+    Remove-Item -LiteralPath $awkNestedFile -Force -ErrorAction SilentlyContinue
+}
+
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }
