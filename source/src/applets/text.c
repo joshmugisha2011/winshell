@@ -671,9 +671,14 @@ int applet_wc(int argc, char **argv) {
 
 /* ------------------------------------------------------------------ grep */
 
+typedef struct { char *pat; int include; } grep_filter;
+
 typedef struct {
     int ignore_case, invert, count, line_no, files_with, files_without, recursive, extended,
         fixed, quiet, word, line_regex, only, no_name, with_name, before, after, max;
+    grep_filter *filters; /* --include / --exclude，按出现顺序，后者匹配覆盖前者 */
+    size_t nfilters, capfilters;
+    strvec exclude_dirs;  /* --exclude-dir，匹配目录基名 */
     int follow; /* -R：递归时跟随符号链接；-r 只把命令行上的链接当普通参数 */
     int silent; /* -s: 打开失败时不打印诊断 */
     int treat_binary; /* -a: 把二进制文件当文本处理 */
@@ -770,6 +775,79 @@ static char *regex_escape(const char *s) {
         sb_addc(&b, *p);
     }
     return sb_steal(&b);
+}
+
+/* grep 的 --include/--exclude/--exclude-dir 使用 shell 通配符匹配基名 */
+static int grep_glob_match(const char *pat, const char *s) {
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (!*pat) return 1;
+            for (const char *p = s; ; p++) {
+                if (grep_glob_match(pat, p)) return 1;
+                if (!*p) return 0;
+            }
+        }
+        if (!*s) return 0;
+        if (*pat == '?') { pat++; s++; continue; }
+        if (*pat == '[') {
+            const char *q = pat + 1;
+            int neg = 0, hit = 0;
+            if (*q == '!' || *q == '^') { neg = 1; q++; }
+            while (*q && *q != ']') {
+                char lo = *q++;
+                char hi = lo;
+                if (*q == '-' && q[1] && q[1] != ']') { q++; hi = *q++; }
+                if (*s >= lo && *s <= hi) hit = 1;
+            }
+            if (*q == ']') q++;
+            if (hit == neg) return 0;
+            pat = q;
+            s++;
+            continue;
+        }
+        if (*pat == '\\' && pat[1]) pat++;
+        if (*pat != *s) return 0;
+        pat++;
+        s++;
+    }
+    return *s == 0;
+}
+
+static void grep_add_filter(grepopts *o, const char *pat, int include) {
+    if (o->nfilters == o->capfilters) {
+        o->capfilters = o->capfilters ? o->capfilters * 2 : 8;
+        o->filters = (grep_filter *)xrealloc(o->filters, o->capfilters * sizeof(grep_filter));
+    }
+    o->filters[o->nfilters].pat = xstrdup(pat);
+    o->filters[o->nfilters].include = include;
+    o->nfilters++;
+}
+
+/* GNU 规则：无过滤选项时包含；否则默认值取决于第一个过滤选项（include 默认排除，
+   exclude 默认包含），再按命令行顺序让最后匹配的选项覆盖结果。 */
+static int grep_file_included(const grepopts *o, const char *name) {
+    if (o->nfilters == 0) return 1;
+    int use = o->filters[0].include ? 0 : 1;
+    for (size_t k = 0; k < o->nfilters; k++) {
+        if (grep_glob_match(o->filters[k].pat, name)) use = o->filters[k].include;
+    }
+    return use;
+}
+
+static int grep_dir_excluded(const grepopts *o, const char *name) {
+    for (size_t k = 0; k < o->exclude_dirs.count; k++) {
+        if (grep_glob_match(o->exclude_dirs.items[k], name)) return 1;
+    }
+    return 0;
+}
+
+static void grep_free_filters(grepopts *o) {
+    for (size_t k = 0; k < o->nfilters; k++) xfree(o->filters[k].pat);
+    xfree(o->filters);
+    o->filters = NULL;
+    o->nfilters = o->capfilters = 0;
+    sv_free(&o->exclude_dirs);
 }
 
 static int word_boundary_ok(const char *line, size_t len, re_match *m) {
@@ -982,6 +1060,12 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
 static int grep_path(regex *re, const char *path, grepopts *o, int show_names, int explicit_arg,
                      int depth) {
     if (depth > 64) return 0; /* -R 跟随链接时的兜底，防 junction 自环 */
+    if (o->exclude_dirs.count) {
+        char *bn = path_basename(path);
+        int skip = (ws_is_dir(path) && grep_dir_excluded(o, bn));
+        xfree(bn);
+        if (skip) return 0;
+    }
     /* Do not stat/GetFileAttributesW a process-substitution pipe path: a
        file-attribute query opens the named-pipe device and consumes the single
        listener instance before fs_open_read can connect. */
@@ -1022,6 +1106,12 @@ static int grep_path(regex *re, const char *path, grepopts *o, int show_names, i
         return total;
         }
     }
+    {
+        char *bn = path_basename(path);
+        int inc = grep_file_included(o, bn);
+        xfree(bn);
+        if (!inc) return 0;
+    }
     HANDLE h;
     if (fs_open_read(path, &h) < 0) {
         if (!o->silent) errf("grep: %s: %s\n", path, ws_strerror());
@@ -1048,6 +1138,7 @@ static int grep_path(regex *re, const char *path, grepopts *o, int show_names, i
 int applet_grep(int argc, char **argv) {
     grepopts o;
     memset(&o, 0, sizeof(o));
+    sv_init(&o.exclude_dirs);
     o.max = -1; /* 未指定 -m：不限制 */
     const char *pattern = NULL;
     strvec pats;
@@ -1060,6 +1151,12 @@ int applet_grep(int argc, char **argv) {
             break;
         }
         if (strcmp(argv[i], "--null-data") == 0) { o.zero = 1; continue; }
+        if (strncmp(argv[i], "--include=", 10) == 0) { grep_add_filter(&o, argv[i] + 10, 1); continue; }
+        if (strcmp(argv[i], "--include") == 0 && i + 1 < argc) { grep_add_filter(&o, argv[++i], 1); continue; }
+        if (strncmp(argv[i], "--exclude=", 10) == 0) { grep_add_filter(&o, argv[i] + 10, 0); continue; }
+        if (strcmp(argv[i], "--exclude") == 0 && i + 1 < argc) { grep_add_filter(&o, argv[++i], 0); continue; }
+        if (strncmp(argv[i], "--exclude-dir=", 14) == 0) { sv_push(&o.exclude_dirs, argv[i] + 14); continue; }
+        if (strcmp(argv[i], "--exclude-dir") == 0 && i + 1 < argc) { sv_push(&o.exclude_dirs, argv[++i]); continue; }
         if (argv[i][0] == '-' && isdigit((unsigned char)argv[i][1])) {
             int n = atoi(argv[i] + 1); /* -NUM = -C NUM */
             o.before = o.after = n;
@@ -1178,7 +1275,11 @@ int applet_grep(int argc, char **argv) {
     }
     re_free(re);
     sb_free(&combined);
-    if (o.quiet && total > 0) return 0;
+    {
+        int qret = (o.quiet && total > 0) ? 0 : (o.err ? 2 : (total > 0 ? 0 : 1));
+        grep_free_filters(&o);
+        return qret;
+    }
     if (o.err) return 2;
     return total > 0 ? 0 : 1;
 }

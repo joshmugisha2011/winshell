@@ -897,6 +897,40 @@ try {
 } finally {
     Remove-Item -LiteralPath $gp -Recurse -Force -ErrorAction SilentlyContinue
 }
+Write-Host '[verify] grep --include/--exclude/--exclude-dir filtering (1.3.24)' -ForegroundColor Cyan
+$ifp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_i_$PID")
+[IO.Directory]::CreateDirectory((Join-Path $ifp 'sub')) | Out-Null
+[IO.Directory]::CreateDirectory((Join-Path $ifp 'keep')) | Out-Null
+[IO.Directory]::CreateDirectory((Join-Path $ifp 'skip.log')) | Out-Null
+$iu8 = New-Object Text.UTF8Encoding($false)
+try {
+    [IO.File]::WriteAllText((Join-Path $ifp 'a.txt'), "hit a`n", $iu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ifp 'b.log'), "hit b`n", $iu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ifp 'c.md'), "hit c`n", $iu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ifp 'sub\x.txt'), "hit subx`n", $iu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ifp 'sub\y.log'), "hit suby`n", $iu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ifp 'keep\k.txt'), "hit keep`n", $iu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ifp 'skip.log\z.txt'), "hit skipdir`n", $iu8) | Out-Null
+    $ifw = $ifp -replace '\\', '/'
+    function Invoke-GrepInc([string]$a) {
+        $out = (& $shell -c "cd '$ifw'; grep $a" 2>$null | Out-String)
+        return @((($out -replace "`r`n", "`n").Trim()), $LASTEXITCODE)
+    }
+    $r = Invoke-GrepInc "--include='*.txt' hit a.txt b.log"
+    if ($r[1] -ne 0 -or $r[0] -ne 'a.txt:hit a') { throw "grep --include explicit files failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-GrepInc "-r --exclude='*.log' --include='*.txt' hit ."
+    if ($r[1] -ne 0 -or $r[0] -notmatch 'c\.md' -or $r[0] -notmatch 'skip\.log/z\.txt') { throw "grep exclude/include order failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-GrepInc "-r --include='*.txt' --exclude='a.txt' hit ."
+    if ($r[1] -ne 0 -or $r[0] -match '(^|\n)\./a\.txt' -or $r[0] -notmatch 'sub/x\.txt') { throw "grep include then exclude failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-GrepInc "-r --exclude-dir=sub --exclude-dir='*.log' hit ."
+    if ($r[1] -ne 0 -or $r[0] -match 'sub/' -or $r[0] -match 'skip\.log/') { throw "grep --exclude-dir failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-GrepInc "-r --exclude=skip.log hit ."
+    if ($r[1] -ne 0 -or $r[0] -notmatch 'skip\.log/z\.txt') { throw "grep --exclude dir mismatch failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-GrepInc "-r --include '*.txt' hit ."
+    if ($r[1] -ne 0 -or $r[0] -match '\.(log|md):') { throw "grep separated --include failed: out=[$($r[0])] rc=$($r[1])" }
+} finally {
+    Remove-Item -LiteralPath $ifp -Recurse -Force -ErrorAction SilentlyContinue
+}
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

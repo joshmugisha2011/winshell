@@ -307,7 +307,7 @@ static const ws_doc g_docs[] = {
  "只输出一列时不补前导空格；多列时按所有常规输入文件大小之和取位数定宽，`-` 或标准输入为可定位的普通文件时按该文件大小计宽；管道/控制台没有已知大小时按 GNU 的 7 列。", "grep(1) sort(1)"},
 
 {"grep", "按模式筛选行",
- "grep [-aivcnlLrRE F G I qwxohHmz] [--null-data] [-e 模式] 模式 [文件...]",
+ "grep [-aivcnlLrRE F G I qwxohHmz] [--null-data] [--include 通配] [--exclude 通配] [--exclude-dir 通配] [-e 模式] 模式 [文件...]",
  "逐行匹配模式，命中即输出该行。",
  "  -i  忽略大小写\n"
  "  -v  反向选择\n"
@@ -322,7 +322,7 @@ static const ws_doc g_docs[] = {
  "  -e  指定模式，可多次  -f  从文件读模式\n"
  "  -m N  每个文件最多匹配 N 行  -H  强制显示文件名\n"
  "  -a  把二进制文件当文本处理  -I  跳过含 NUL 的二进制文件\n"
- "  -z / --null-data  记录以 NUL 分隔，输出也以 NUL 终止（-c/-l 仍用换行，\n"
+ "  --include / --exclude  按基名通配过滤文件（后者顺序覆盖前者）；--include 不筛目录\n" "  --exclude-dir  按基名通配跳过目录（含命令行显式给出的目录）\n" "  -z / --null-data  记录以 NUL 分隔，输出也以 NUL 终止（-c/-l 仍用换行，\n"
  "             上下文分组分隔符仍为 -- 换行）；\r 与换行在记录内作为普通数据保留",
  "BRE 会自动翻译成 ERE，因此 \\( \\) \\| \\+ \\? 都生效；-P 不支持。\n"
  "空模式（grep ''）匹配所有行，与 GNU 一致。\n"
