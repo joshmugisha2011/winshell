@@ -681,6 +681,7 @@ typedef struct {
     strvec exclude_dirs;  /* --exclude-dir，匹配目录基名 */
     int color;            /* 0 关闭，1 always，2 auto */
     int color_on;         /* 解析完后决定的实际是否着色 */
+    int byte_offset;      /* -b: 输出字节偏移 */
     char col_ms[32], col_mc[32], col_fn[32], col_ln[32], col_bn[32], col_se[32];
     int follow; /* -R：递归时跟随符号链接；-r 只把命令行上的链接当普通参数 */
     int silent; /* -s: 打开失败时不打印诊断 */
@@ -702,9 +703,11 @@ static int grep_read_nul(text_reader *r, strbuf *line) {
             if (z) {
                 sb_add(line, start, (size_t)(z - start));
                 r->pos += (size_t)(z - start) + 1;
+                r->consumed += (unsigned long long)(z - start) + 1;
                 return 1;
             }
             sb_add(line, start, avail);
+            r->consumed += (unsigned long long)avail;
             r->pos = r->len = 0;
         }
         if (r->eof) return line->len ? 1 : 0;
@@ -1000,7 +1003,7 @@ static void grep_write_highlight(regex *re, const char *text, size_t len, const 
 
 static void grep_s_print(const char *label, long lineno, int line_no, char sep,
                          const char *text, size_t len, int zero, const grepopts *o,
-                         regex *re, int highlight, int context) {
+                         regex *re, int highlight, int context, unsigned long long off) {
     int col = o->color_on;
     if (label) {
         if (col) grep_col_start(o->col_fn);
@@ -1019,6 +1022,14 @@ static void grep_s_print(const char *label, long lineno, int line_no, char sep,
         outf("%c", sep);
         if (col) grep_col_end(o->col_se);
     }
+    if (o->byte_offset) {
+        if (col) grep_col_start(o->col_bn);
+        outf("%llu", off);
+        if (col) grep_col_end(o->col_bn);
+        if (col) grep_col_start(o->col_se);
+        outf("%c", sep);
+        if (col) grep_col_end(o->col_se);
+    }
     if (highlight && col) grep_write_highlight(re, text, len, o, o->col_ms);
     else io_write(ws_io, 0, text, len);
     if (zero) io_write(ws_io, 0, "\0", 1);
@@ -1026,7 +1037,7 @@ static void grep_s_print(const char *label, long lineno, int line_no, char sep,
 }
 
 static void grep_s_only(regex *re, const char *line, size_t len, const char *label, long lineno,
-                        const grepopts *o) {
+                        const grepopts *o, unsigned long long off) {
     size_t from = 0;
     re_match m;
     while (from <= len && re_search(re, line, len, from, &m, 1)) {
@@ -1054,6 +1065,14 @@ static void grep_s_only(regex *re, const char *line, size_t len, const char *lab
             out(":");
             if (o->color_on) grep_col_end(o->col_se);
         }
+        if (o->byte_offset) {
+            if (o->color_on) grep_col_start(o->col_bn);
+            outf("%llu", off + (unsigned long long)m.start);
+            if (o->color_on) grep_col_end(o->col_bn);
+            if (o->color_on) grep_col_start(o->col_se);
+            out(":");
+            if (o->color_on) grep_col_end(o->col_se);
+        }
         if (o->color_on) grep_col_start(o->col_ms);
         io_write(ws_io, 0, line + m.start, (size_t)(m.end - m.start));
         if (o->color_on) grep_col_end(o->col_ms);
@@ -1076,10 +1095,11 @@ typedef struct {
     char **before;
     size_t *before_len;
     long *before_no;
+    unsigned long long *before_off;
     int before_cap, before_head, before_cnt;
 } grep_s_state;
 
-static void grep_s_push_before(grep_s_state *g, const char *text, size_t len, long num) {
+static void grep_s_push_before(grep_s_state *g, const char *text, size_t len, long num, unsigned long long off) {
     if (!g->ctx || g->before_cap <= 0) return;
     int slot;
     if (g->before_cnt < g->before_cap) {
@@ -1093,15 +1113,17 @@ static void grep_s_push_before(grep_s_state *g, const char *text, size_t len, lo
     g->before[slot] = xstrndup(text, len);
     g->before_len[slot] = len;
     g->before_no[slot] = num;
+    g->before_off[slot] = off;
 }
 
-static void grep_s_context(grep_s_state *g, long num, const char *text, size_t len, char sep) {
+static void grep_s_context(grep_s_state *g, long num, const char *text, size_t len, char sep,
+                           unsigned long long off) {
     if (g->last_printed >= 0 && num > g->last_printed + 1) {
         if (g->o->color_on) { grep_col_start(g->o->col_se); out("--"); grep_col_end(g->o->col_se); out("\n"); }
         else out("--\n");
     }
     int hl = (sep == ':') && !g->o->invert;
-    grep_s_print(g->label, num, g->o->line_no, sep, text, len, g->o->zero, g->o, g->re, hl, 1);
+    grep_s_print(g->label, num, g->o->line_no, sep, text, len, g->o->zero, g->o, g->re, hl, 1, off);
     g->last_printed = num;
 }
 
@@ -1123,6 +1145,7 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
         g.before = (char **)xcalloc((size_t)g.before_cap, sizeof(char *));
         g.before_len = (size_t *)xcalloc((size_t)g.before_cap, sizeof(size_t));
         g.before_no = (long *)xcalloc((size_t)g.before_cap, sizeof(long));
+        g.before_off = (unsigned long long *)xcalloc((size_t)g.before_cap, sizeof(unsigned long long));
     }
     text_reader r;
     text_reader_init(&r, h);
@@ -1130,6 +1153,7 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
     sb_init(&line);
     int binary_skip = 0;
     for (;;) {
+        unsigned long long cur_off = r.consumed;
         int rr = o->zero ? grep_read_nul(&r, &line) : text_reader_line(&r, &line, NULL);
         if (rr < 0) {
             if (label) errf("grep: %s: %s\n", label, ws_strerror());
@@ -1149,7 +1173,7 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
         size_t llen = (o->treat_binary || o->zero) ? line.len : strlen(text);
         if (g.stopped) {
             if (g.after_left > 0) {
-                grep_s_context(&g, g.lineno, text, llen, '-');
+                grep_s_context(&g, g.lineno, text, llen, '-', cur_off);
                 g.after_left--;
             }
             if (g.after_left <= 0) break;
@@ -1166,13 +1190,13 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
                     int slot = (g.before_head + k) % g.before_cap;
                     long bn = g.before_no[slot];
                     if (bn <= g.last_printed) continue;
-                    grep_s_context(&g, bn, g.before[slot], g.before_len[slot], '-');
+                    grep_s_context(&g, bn, g.before[slot], g.before_len[slot], '-', g.before_off[slot]);
                 }
-                grep_s_context(&g, g.lineno, text, llen, ':');
+                grep_s_context(&g, g.lineno, text, llen, ':', cur_off);
                 g.after_left = o->after;
             } else if (!o->quiet && !o->count && !o->files_with && !o->files_without) {
-                if (o->only) grep_s_only(re, text, llen, label, g.lineno, o);
-                else grep_s_print(label, g.lineno, o->line_no, ':', text, llen, o->zero, o, re, !o->invert, 0);
+                if (o->only) grep_s_only(re, text, llen, label, g.lineno, o, cur_off);
+                else grep_s_print(label, g.lineno, o->line_no, ':', text, llen, o->zero, o, re, !o->invert, 0, cur_off);
             }
             if (o->quiet || o->files_with || o->files_without) stop_now = 1;
             if (o->max > 0 && g.found >= o->max) {
@@ -1180,16 +1204,17 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
                 else stop_now = 1;
             }
         } else if (g.ctx && g.after_left > 0) {
-            grep_s_context(&g, g.lineno, text, llen, '-');
+            grep_s_context(&g, g.lineno, text, llen, '-', cur_off);
             g.after_left--;
         }
-        if (g.ctx && !g.stopped) grep_s_push_before(&g, text, llen, g.lineno);
+        if (g.ctx && !g.stopped) grep_s_push_before(&g, text, llen, g.lineno, cur_off);
         if (stop_now) break;
     }
     for (int k = 0; k < g.before_cap; k++) xfree(g.before[k]);
     xfree(g.before);
     xfree(g.before_len);
     xfree(g.before_no);
+    xfree(g.before_off);
     sb_free(&line);
     if (binary_skip) g.found = 0;
     if (o->count && !o->quiet) {
@@ -1385,6 +1410,7 @@ int applet_grep(int argc, char **argv) {
             case 'a': o.treat_binary = 1; o.ignore_binary = 0; break;
             case 'I': o.ignore_binary = 1; o.treat_binary = 0; break;
             case 'z': o.zero = 1; break;
+            case 'b': o.byte_offset = 1; break;
             default:
                 errf("grep: invalid option -- '%c'\n", *p);
                 return 2;

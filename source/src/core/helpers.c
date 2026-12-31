@@ -80,6 +80,7 @@ int text_reader_line(text_reader *r, strbuf *line, int *had_nl) {
                 size_t n = (size_t)(nl - start);
                 sb_add(line, start, n);
                 r->pos += n + 1;
+                r->consumed += (unsigned long long)(n + 1);
                 if (line->len && line->data[line->len - 1] == '\r') {
                     line->len--;
                     line->data[line->len] = 0;
@@ -88,6 +89,7 @@ int text_reader_line(text_reader *r, strbuf *line, int *had_nl) {
                 return 1;
             }
             sb_add(line, start, avail);
+            r->consumed += (unsigned long long)avail;
             r->pos = r->len = 0;
         }
         if (r->eof) {

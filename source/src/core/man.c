@@ -307,7 +307,7 @@ static const ws_doc g_docs[] = {
  "只输出一列时不补前导空格；多列时按所有常规输入文件大小之和取位数定宽，`-` 或标准输入为可定位的普通文件时按该文件大小计宽；管道/控制台没有已知大小时按 GNU 的 7 列。", "grep(1) sort(1)"},
 
 {"grep", "按模式筛选行",
- "grep [-aivcnlLrRE F G I qwxohHmz] [--null-data] [--include 通配] [--exclude 通配] [--exclude-dir 通配] [--color[=WHEN]] [-e 模式] 模式 [文件...]",
+ "grep [-aivcnlLrRE F G I qwxohHmzb] [--null-data] [--include 通配] [--exclude 通配] [--exclude-dir 通配] [--color[=WHEN]] [-e 模式] 模式 [文件...]",
  "逐行匹配模式，命中即输出该行。",
  "  -i  忽略大小写\n"
  "  -v  反向选择\n"
@@ -321,8 +321,8 @@ static const ws_doc g_docs[] = {
  "  -q  静默，只看退出码  -h -H  文件名头开关\n"
  "  -e  指定模式，可多次  -f  从文件读模式\n"
  "  -m N  每个文件最多匹配 N 行  -H  强制显示文件名\n"
- "  -a  把二进制文件当文本处理  -I  跳过含 NUL 的二进制文件\n"
- "  --include / --exclude  按基名通配过滤文件（后者顺序覆盖前者）；--include 不筛目录\n" "  --exclude-dir  按基名通配跳过目录（含命令行显式给出的目录）\n" "  --exclude-from 文件  从文件逐行读入排除通配，空行忽略；缺文件报错返回 2\n" "  --color[=WHEN] / --colour[=WHEN]  WHEN 为 never、always、auto（--color 不带值等同 auto）；\n" "              auto 仅在 stdout 直接连控制台时着色；匹配红、文件名品红、行号绿、分隔符青，\n" "              使用 GNU 默认 GREP_COLORS 配色并输出 ESC[K；-v 的整行不额外着色；GREP_COLORS/GREP_COLOURS 支持 ms/fn/ln/se 四项（空值关闭，其他键忽略）\n" "  -z / --null-data  记录以 NUL 分隔，输出也以 NUL 终止（-c/-l 仍用换行，\n"
+ "  -a  把二进制文件当文本处理  -I  跳过含 NUL 的二进制文件\n" "  -b / --byte-offset  在行号之后输出记录（-o 时为每个匹配）的原始字节偏移；\n" "             偏移按输入字节计，包含 CR/LF/NUL；着色时用 bn 色，上下文行也输出\n"
+ "  --include / --exclude  按基名通配过滤文件（后者顺序覆盖前者）；--include 不筛目录\n" "  --exclude-dir  按基名通配跳过目录（含命令行显式给出的目录）\n" "  --exclude-from 文件  从文件逐行读入排除通配，空行忽略；缺文件报错返回 2\n" "  --color[=WHEN] / --colour[=WHEN]  WHEN 为 never、always、auto（--color 不带值等同 auto）；\n" "              auto 仅在 stdout 直接连控制台时着色；匹配红、文件名品红、行号绿、分隔符青，\n" "              使用 GNU 默认 GREP_COLORS 配色并输出 ESC[K；-v 的整行不额外着色；GREP_COLORS/GREP_COLOURS 支持 ms/fn/ln/bn/se 五项（空值关闭，其他键忽略）\n" "  -z / --null-data  记录以 NUL 分隔，输出也以 NUL 终止（-c/-l 仍用换行，\n"
  "             上下文分组分隔符仍为 -- 换行）；\r 与换行在记录内作为普通数据保留",
  "BRE 会自动翻译成 ERE，因此 \\( \\) \\| \\+ \\? 都生效；-P 不支持。\n"
  "空模式（grep ''）匹配所有行，与 GNU 一致。\n"

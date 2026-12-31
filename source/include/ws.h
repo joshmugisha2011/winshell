@@ -162,7 +162,7 @@ static inline int ws_wputenv(const wchar_t *name, const wchar_t *value) {
 }
 
 #ifndef WS_VERSION
-#define WS_VERSION "1.3.26"
+#define WS_VERSION "1.3.27"
 #endif
 
 /* ------------------------------------------------------------------ memory */
@@ -303,6 +303,7 @@ typedef struct {
     size_t len, pos;
     int eof;
     int has_nul;
+    unsigned long long consumed; /* 已从输入消耗的原始字节数（含换行与 CR） */
 } text_reader;
 
 void text_reader_init(text_reader *r, HANDLE h);

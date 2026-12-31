@@ -988,6 +988,41 @@ try {
 } finally {
     Remove-Item -LiteralPath $ep -Recurse -Force -ErrorAction SilentlyContinue
 }
+Write-Host '[verify] grep -b byte offsets with color/z/context (1.3.27)' -ForegroundColor Cyan
+$bp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_b_$PID")
+[IO.Directory]::CreateDirectory($bp) | Out-Null
+$bu8 = New-Object Text.UTF8Encoding($false)
+try {
+    [IO.File]::WriteAllText((Join-Path $bp 'a.txt'), "alpha`nbeta`nalpha`nfoo`n", $bu8) | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $bp 'crlf.txt'), $bu8.GetBytes("alpha`r`nbeta`r`nalpha`r`n")) | Out-Null
+    $bpw = $bp -replace '\\', '/'
+    function Invoke-GrepOff([string]$a) {
+        $out = (& $shell -c "cd '$bpw'; grep $a" 2>$null | Out-String)
+        return @((($out -replace "`r`n", "`n").Trim()), $LASTEXITCODE)
+    }
+    $r = Invoke-GrepOff "-b alpha a.txt"
+    if ($r[1] -ne 0 -or $r[0] -ne "0:alpha`n11:alpha") { throw "grep -b failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-GrepOff "-bn alpha a.txt"
+    if ($r[1] -ne 0 -or $r[0] -ne "1:0:alpha`n3:11:alpha") { throw "grep -bn failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-GrepOff "-b -o 'a[a-z]*' a.txt"
+    if ($r[1] -ne 0 -or $r[0] -ne "0:alpha`n9:a`n11:alpha") { throw "grep -b -o failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-GrepOff "-b -A 1 beta a.txt"
+    if ($r[1] -ne 0 -or $r[0] -ne "6:beta`n11-alpha") { throw "grep -b -A failed: out=[$($r[0])] rc=$($r[1])" }
+    $r = Invoke-GrepOff "-b alpha crlf.txt"
+    if ($r[1] -ne 0 -or $r[0] -ne "0:alpha`n13:alpha") { throw "grep -b CRLF failed: out=[$($r[0])] rc=$($r[1])" }
+    $C = [char]27; $oldEnv = $env:GREP_COLORS
+    try {
+        $env:GREP_COLORS = 'ms=31:fn=33:ln=34:bn=35:se=36'
+        $null = & $shell -c "cd '$bpw'; grep --color=always -b -n alpha a.txt > bout.bin" 2>$null
+        if ($LASTEXITCODE -ne 0) { throw "grep -b color failed: exit=$LASTEXITCODE" }
+        $got = [IO.File]::ReadAllText((Join-Path $bp 'bout.bin'), $bu8) -replace "`r`n", "`n"
+        $want = "$C[34m$C[K1$C[m$C[K$C[36m$C[K:$C[m$C[K$C[35m$C[K0$C[m$C[K$C[36m$C[K:$C[m$C[K$C[31m$C[Kalpha$C[m$C[K`n"
+        $want += "$C[34m$C[K3$C[m$C[K$C[36m$C[K:$C[m$C[K$C[35m$C[K11$C[m$C[K$C[36m$C[K:$C[m$C[K$C[31m$C[Kalpha$C[m$C[K`n"
+        if ($got -ne $want) { throw "grep -b color mismatch: got=[$($got -replace $C,'E' -replace "`n",'|')]" }
+    } finally { $env:GREP_COLORS = $oldEnv }
+} finally {
+    Remove-Item -LiteralPath $bp -Recurse -Force -ErrorAction SilentlyContinue
+}
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }
