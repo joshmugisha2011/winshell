@@ -931,6 +931,32 @@ try {
 } finally {
     Remove-Item -LiteralPath $ifp -Recurse -Force -ErrorAction SilentlyContinue
 }
+Write-Host '[verify] grep --color ANSI output and auto/never (1.3.25)' -ForegroundColor Cyan
+$cp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_c_$PID")
+[IO.Directory]::CreateDirectory($cp) | Out-Null
+$cf = [IO.Path]::Combine($cp, 'a.txt'); $co = [IO.Path]::Combine($cp, 'cout.bin')
+$cu8 = New-Object Text.UTF8Encoding($false)
+try {
+    [IO.File]::WriteAllText($cf, "alpha beta alpha`nfoo`nbeta`n", $cu8) | Out-Null
+    $cpw = $cp -replace '\\', '/'
+    $C = [char]27
+    $mc = "$C[01;31m$C[K"; $rs = "$C[m$C[K"; $ln = "$C[32m$C[K"; $sp = "$C[36m$C[K"
+    $cchecks = @(
+        @("--color=always alpha a.txt", ("$mc" + 'alpha' + $rs + ' beta ' + $mc + 'alpha' + $rs + "`n")),
+        @("--color=always -n alpha a.txt", ("$ln" + '1' + $rs + $sp + ':' + $rs + $mc + 'alpha' + $rs + ' beta ' + $mc + 'alpha' + $rs + "`n")),
+        @("--color=always -A 1 beta a.txt", ('alpha ' + $mc + 'beta' + $rs + " alpha`nfoo`n" + $mc + 'beta' + $rs + "`n")),
+        @("--color=auto alpha a.txt", "alpha beta alpha`n"),
+        @("--color=never alpha a.txt", "alpha beta alpha`n")
+    )
+    foreach ($cc in $cchecks) {
+        $raw = & $shell -c "cd '$cpw'; grep $($cc[0]) > cout.bin" 2>$null
+        if ($LASTEXITCODE -ne 0) { throw "grep color check failed for [$($cc[0])]: exit=$LASTEXITCODE" }
+        $got = [IO.File]::ReadAllText($co, $cu8) -replace "`r`n", "`n"
+        if ($got -ne $cc[1]) { throw "grep color output mismatch for [$($cc[0])]: got=[$($got -replace $C,'E' -replace "`n",'|')] want=[$($cc[1] -replace $C,'E' -replace "`n",'|')]" }
+    }
+} finally {
+    Remove-Item -LiteralPath $cp -Recurse -Force -ErrorAction SilentlyContinue
+}
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }
