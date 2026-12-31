@@ -87,7 +87,7 @@ fn main() {
     // DPI 感知，避免高分屏上文字发虚。
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.3.25.0" processorArchitecture="amd64" name="WinShell.Installer" type="win32"/>
+  <assemblyIdentity version="1.3.26.0" processorArchitecture="amd64" name="WinShell.Installer" type="win32"/>
   <description>WinShell installer</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -130,11 +130,11 @@ fn main() {
                  BEGIN\n\
                      VALUE \"CompanyName\",      \"WinShell\"\n\
                      VALUE \"FileDescription\",  \"WinShell installer\"\n\
-                     VALUE \"FileVersion\",      \"1.3.25.0\"\n\
+                     VALUE \"FileVersion\",      \"1.3.26.0\"\n\
                      VALUE \"InternalName\",     \"winshell-installer\"\n\
                      VALUE \"OriginalFilename\", \"winshell-installer.exe\"\n\
                      VALUE \"ProductName\",      \"WinShell\"\n\
-                     VALUE \"ProductVersion\",   \"1.3.25.0\"\n\
+                     VALUE \"ProductVersion\",   \"1.3.26.0\"\n\
                      VALUE \"LegalCopyright\",   \"MIT License\"\n\
                  END\n\
              END\n\

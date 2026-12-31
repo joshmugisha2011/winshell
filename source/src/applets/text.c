@@ -681,6 +681,7 @@ typedef struct {
     strvec exclude_dirs;  /* --exclude-dir，匹配目录基名 */
     int color;            /* 0 关闭，1 always，2 auto */
     int color_on;         /* 解析完后决定的实际是否着色 */
+    char col_ms[32], col_mc[32], col_fn[32], col_ln[32], col_bn[32], col_se[32];
     int follow; /* -R：递归时跟随符号链接；-r 只把命令行上的链接当普通参数 */
     int silent; /* -s: 打开失败时不打印诊断 */
     int treat_binary; /* -a: 把二进制文件当文本处理 */
@@ -896,14 +897,83 @@ static int grep_find(regex *re, const char *line, size_t len, int word, int line
 
 /* text_reader 声明在 ws.h、实现在 helpers.c：grep/sed/awk 共用分块逐行读取。 */
 
-#define GR_COL_MATCH "\x1b[01;31m\x1b[K"
 #define GR_COL_RESET "\x1b[m\x1b[K"
-#define GR_COL_FN    "\x1b[35m\x1b[K"
-#define GR_COL_LN    "\x1b[32m\x1b[K"
-#define GR_COL_SEP   "\x1b[36m\x1b[K"
+
+static void grep_color_defaults(grepopts *o) {
+    snprintf(o->col_ms, sizeof o->col_ms, "01;31");
+    snprintf(o->col_mc, sizeof o->col_mc, "01;31");
+    snprintf(o->col_fn, sizeof o->col_fn, "35");
+    snprintf(o->col_ln, sizeof o->col_ln, "32");
+    snprintf(o->col_bn, sizeof o->col_bn, "32");
+    snprintf(o->col_se, sizeof o->col_se, "36");
+}
+
+static void grep_set_col(char *dst, size_t cap, const char *v) {
+    size_t n = strlen(v);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, v, n);
+    dst[n] = 0;
+}
+
+/* 读取 GREP_COLORS/GREP_COLOURS 的 ms/mc/fn/ln/bn/se 六项；未涉及项保持默认 */
+static void grep_load_colors(grepopts *o) {
+    grep_color_defaults(o);
+    const char *env = getenv("GREP_COLORS");
+    if (!env) env = getenv("GREP_COLOURS");
+    if (!env || !*env) return;
+    char *copy = xstrdup(env);
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
+        char *eq = strchr(tok, '=');
+        if (!eq) continue;
+        *eq++ = 0;
+        if (strcmp(tok, "ms") == 0) grep_set_col(o->col_ms, sizeof o->col_ms, eq);
+        else if (strcmp(tok, "mc") == 0) grep_set_col(o->col_mc, sizeof o->col_mc, eq);
+        else if (strcmp(tok, "fn") == 0) grep_set_col(o->col_fn, sizeof o->col_fn, eq);
+        else if (strcmp(tok, "ln") == 0) grep_set_col(o->col_ln, sizeof o->col_ln, eq);
+        else if (strcmp(tok, "bn") == 0) grep_set_col(o->col_bn, sizeof o->col_bn, eq);
+        else if (strcmp(tok, "se") == 0) grep_set_col(o->col_se, sizeof o->col_se, eq);
+    }
+    xfree(copy);
+}
+
+static void grep_col_start(const char *code) {
+    if (code && *code) outf("\x1b[%sm\x1b[K", code);
+}
+static void grep_col_end(const char *code) {
+    if (code && *code) outf("%s", GR_COL_RESET);
+}
+
+/* --exclude-from：每行一个通配模式，忽略空行；返回 -1 时已打印错误 */
+static int grep_add_exclude_from(grepopts *o, const char *file) {
+    HANDLE h;
+    if (fs_open_read(file, &h) < 0) {
+        errf("grep: %s: %s\n", file, ws_strerror());
+        return -1;
+    }
+    strbuf sb;
+    sb_init(&sb);
+    if (fs_read_all(h, &sb) < 0) {
+        errf("grep: %s: %s\n", file, ws_strerror());
+        if (h != ws_io->in) fs_close(h);
+        sb_free(&sb);
+        return -1;
+    }
+    if (h != ws_io->in) fs_close(h);
+    strvec lines;
+    sv_init(&lines);
+    split_lines(sb.data ? sb.data : "", sb.len, &lines);
+    for (size_t k = 0; k < lines.count; k++) {
+        if (lines.items[k][0]) grep_add_filter(o, lines.items[k], 0);
+    }
+    sv_free(&lines);
+    sb_free(&sb);
+    return 0;
+}
 
 /* 按默认 GREP_COLORS 把一行中的匹配片段标红（前缀加 ESC[K 与 GNU 一致） */
-static void grep_write_highlight(regex *re, const char *text, size_t len, const grepopts *o) {
+static void grep_write_highlight(regex *re, const char *text, size_t len, const grepopts *o,
+                                 const char *mcolor) {
     if (!re || o->invert) {
         io_write(ws_io, 0, text, len);
         return;
@@ -920,9 +990,9 @@ static void grep_write_highlight(regex *re, const char *text, size_t len, const 
             continue;
         }
         if ((size_t)m.start > from) io_write(ws_io, 0, text + from, (size_t)m.start - from);
-        outf("%s", GR_COL_MATCH);
+        grep_col_start(mcolor);
         io_write(ws_io, 0, text + m.start, (size_t)(m.end - m.start));
-        outf("%s", GR_COL_RESET);
+        grep_col_end(mcolor);
         from = (size_t)m.end;
     }
     if (from < len) io_write(ws_io, 0, text + from, len - from);
@@ -930,25 +1000,26 @@ static void grep_write_highlight(regex *re, const char *text, size_t len, const 
 
 static void grep_s_print(const char *label, long lineno, int line_no, char sep,
                          const char *text, size_t len, int zero, const grepopts *o,
-                         regex *re, int highlight) {
+                         regex *re, int highlight, int context) {
     int col = o->color_on;
     if (label) {
-        if (col) outf("%s", GR_COL_FN);
+        if (col) grep_col_start(o->col_fn);
         outf("%s", label);
-        if (col) outf("%s", GR_COL_RESET);
-        if (col) outf("%s", GR_COL_SEP);
+        if (col) grep_col_end(o->col_fn);
+        if (col) grep_col_start(o->col_se);
         outf("%c", sep);
-        if (col) outf("%s", GR_COL_RESET);
+        if (col) grep_col_end(o->col_se);
     }
     if (line_no) {
-        if (col) outf("%s", GR_COL_LN);
+        const char *lc = o->col_ln;
+        if (col) grep_col_start(lc);
         outf("%ld", lineno);
-        if (col) outf("%s", GR_COL_RESET);
-        if (col) outf("%s", GR_COL_SEP);
+        if (col) grep_col_end(lc);
+        if (col) grep_col_start(o->col_se);
         outf("%c", sep);
-        if (col) outf("%s", GR_COL_RESET);
+        if (col) grep_col_end(o->col_se);
     }
-    if (highlight && col) grep_write_highlight(re, text, len, o);
+    if (highlight && col) grep_write_highlight(re, text, len, o, o->col_ms);
     else io_write(ws_io, 0, text, len);
     if (zero) io_write(ws_io, 0, "\0", 1);
     else out("\n");
@@ -968,24 +1039,24 @@ static void grep_s_only(regex *re, const char *line, size_t len, const char *lab
             continue;
         }
         if (label) {
-            if (o->color_on) outf("%s", GR_COL_FN);
+            if (o->color_on) grep_col_start(o->col_fn);
             outf("%s", label);
-            if (o->color_on) outf("%s", GR_COL_RESET);
-            if (o->color_on) outf("%s", GR_COL_SEP);
+            if (o->color_on) grep_col_end(o->col_fn);
+            if (o->color_on) grep_col_start(o->col_se);
             out(":");
-            if (o->color_on) outf("%s", GR_COL_RESET);
+            if (o->color_on) grep_col_end(o->col_se);
         }
         if (o->line_no) {
-            if (o->color_on) outf("%s", GR_COL_LN);
+            if (o->color_on) grep_col_start(o->col_ln);
             outf("%ld", lineno);
-            if (o->color_on) outf("%s", GR_COL_RESET);
-            if (o->color_on) outf("%s", GR_COL_SEP);
+            if (o->color_on) grep_col_end(o->col_ln);
+            if (o->color_on) grep_col_start(o->col_se);
             out(":");
-            if (o->color_on) outf("%s", GR_COL_RESET);
+            if (o->color_on) grep_col_end(o->col_se);
         }
-        if (o->color_on) outf("%s", GR_COL_MATCH);
+        if (o->color_on) grep_col_start(o->col_ms);
         io_write(ws_io, 0, line + m.start, (size_t)(m.end - m.start));
-        if (o->color_on) outf("%s", GR_COL_RESET);
+        if (o->color_on) grep_col_end(o->col_ms);
         if (o->zero) io_write(ws_io, 0, "\0", 1);
         else out("\n");
         from = (size_t)m.end;
@@ -1026,11 +1097,11 @@ static void grep_s_push_before(grep_s_state *g, const char *text, size_t len, lo
 
 static void grep_s_context(grep_s_state *g, long num, const char *text, size_t len, char sep) {
     if (g->last_printed >= 0 && num > g->last_printed + 1) {
-        if (g->o->color_on) { outf("%s", GR_COL_SEP); out("--"); outf("%s", GR_COL_RESET); out("\n"); }
+        if (g->o->color_on) { grep_col_start(g->o->col_se); out("--"); grep_col_end(g->o->col_se); out("\n"); }
         else out("--\n");
     }
     int hl = (sep == ':') && !g->o->invert;
-    grep_s_print(g->label, num, g->o->line_no, sep, text, len, g->o->zero, g->o, g->re, hl);
+    grep_s_print(g->label, num, g->o->line_no, sep, text, len, g->o->zero, g->o, g->re, hl, 1);
     g->last_printed = num;
 }
 
@@ -1101,7 +1172,7 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
                 g.after_left = o->after;
             } else if (!o->quiet && !o->count && !o->files_with && !o->files_without) {
                 if (o->only) grep_s_only(re, text, llen, label, g.lineno, o);
-                else grep_s_print(label, g.lineno, o->line_no, ':', text, llen, o->zero, o, re, !o->invert);
+                else grep_s_print(label, g.lineno, o->line_no, ':', text, llen, o->zero, o, re, !o->invert, 0);
             }
             if (o->quiet || o->files_with || o->files_without) stop_now = 1;
             if (o->max > 0 && g.found >= o->max) {
@@ -1210,6 +1281,7 @@ int applet_grep(int argc, char **argv) {
     grepopts o;
     memset(&o, 0, sizeof(o));
     sv_init(&o.exclude_dirs);
+    grep_load_colors(&o);
     o.max = -1; /* 未指定 -m：不限制 */
     const char *pattern = NULL;
     strvec pats;
@@ -1238,6 +1310,14 @@ int applet_grep(int argc, char **argv) {
         if (strcmp(argv[i], "--exclude") == 0 && i + 1 < argc) { grep_add_filter(&o, argv[++i], 0); continue; }
         if (strncmp(argv[i], "--exclude-dir=", 14) == 0) { sv_push(&o.exclude_dirs, argv[i] + 14); continue; }
         if (strcmp(argv[i], "--exclude-dir") == 0 && i + 1 < argc) { sv_push(&o.exclude_dirs, argv[++i]); continue; }
+        if (strncmp(argv[i], "--exclude-from=", 15) == 0) {
+            if (grep_add_exclude_from(&o, argv[i] + 15) < 0) { grep_free_filters(&o); return 2; }
+            continue;
+        }
+        if (strcmp(argv[i], "--exclude-from") == 0 && i + 1 < argc) {
+            if (grep_add_exclude_from(&o, argv[++i]) < 0) { grep_free_filters(&o); return 2; }
+            continue;
+        }
         if (argv[i][0] == '-' && isdigit((unsigned char)argv[i][1])) {
             int n = atoi(argv[i] + 1); /* -NUM = -C NUM */
             o.before = o.after = n;

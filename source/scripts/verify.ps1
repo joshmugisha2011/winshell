@@ -957,6 +957,37 @@ try {
 } finally {
     Remove-Item -LiteralPath $cp -Recurse -Force -ErrorAction SilentlyContinue
 }
+Write-Host '[verify] grep GREP_COLORS overrides and --exclude-from (1.3.26)' -ForegroundColor Cyan
+$ep = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_e_$PID")
+[IO.Directory]::CreateDirectory((Join-Path $ep 'sub')) | Out-Null
+$eu8 = New-Object Text.UTF8Encoding($false)
+try {
+    [IO.File]::WriteAllText((Join-Path $ep 'a.txt'), "hit a`n", $eu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ep 'b.log'), "hit b`n", $eu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ep 'c.md'), "hit c`n", $eu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ep 'sub\x.txt'), "hit x`n", $eu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ep 'pat.txt'), "*.log`n*.md`n", $eu8) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ep 'col.txt'), "alpha beta alpha`nfoo`nbeta`n", $eu8) | Out-Null
+    $epw = $ep -replace '\\', '/'
+    $out = (& $shell -c "cd '$epw'; grep -r --exclude-from=pat.txt hit ." 2>$null | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($out -replace "`r`n", "`n").Trim() -ne "./a.txt:hit a`n./sub/x.txt:hit x") { throw "grep --exclude-from failed: out=[$out] rc=$LASTEXITCODE" }
+    $null = & $shell -c "cd '$epw'; grep -r --exclude-from=no.txt hit ." 2>$null
+    if ($LASTEXITCODE -ne 2) { throw "grep --exclude-from missing file check failed: exit=$LASTEXITCODE" }
+    $C = [char]27
+    $oldEnv = $env:GREP_COLORS
+    try {
+        $env:GREP_COLORS = 'ms=31:mc=32:fn=33:ln=34:bn=35:se=36'
+        $raw = & $shell -c "cd '$epw'; grep --color=always -n -A 1 beta col.txt > cout.bin" 2>$null
+        if ($LASTEXITCODE -ne 0) { throw "grep GREP_COLORS command failed: exit=$LASTEXITCODE" }
+        $s = [IO.File]::ReadAllText((Join-Path $ep 'cout.bin'), $eu8) -replace "`r`n", "`n"
+        $want1 = "$C[34m$C[K1$C[m$C[K$C[36m$C[K:$C[m$C[Kalpha $C[31m$C[Kbeta$C[m$C[K alpha`n"
+        $want2 = "$C[34m$C[K2$C[m$C[K$C[36m$C[K-$C[m$C[Kfoo`n"
+        $want3 = "$C[34m$C[K3$C[m$C[K$C[36m$C[K:$C[m$C[K$C[31m$C[Kbeta$C[m$C[K`n"
+        if ($s -ne ($want1 + $want2 + $want3)) { throw "grep GREP_COLORS output mismatch: got=[$($s -replace $C,'E' -replace "`n",'|')]" }
+    } finally { $env:GREP_COLORS = $oldEnv }
+} finally {
+    Remove-Item -LiteralPath $ep -Recurse -Force -ErrorAction SilentlyContinue
+}
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

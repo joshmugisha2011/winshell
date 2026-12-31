@@ -322,7 +322,7 @@ static const ws_doc g_docs[] = {
  "  -e  指定模式，可多次  -f  从文件读模式\n"
  "  -m N  每个文件最多匹配 N 行  -H  强制显示文件名\n"
  "  -a  把二进制文件当文本处理  -I  跳过含 NUL 的二进制文件\n"
- "  --include / --exclude  按基名通配过滤文件（后者顺序覆盖前者）；--include 不筛目录\n" "  --exclude-dir  按基名通配跳过目录（含命令行显式给出的目录）\n" "  --color[=WHEN] / --colour[=WHEN]  WHEN 为 never、always、auto（--color 不带值等同 auto）；\n" "              auto 仅在 stdout 直接连控制台时着色；匹配红、文件名品红、行号绿、分隔符青，\n" "              使用 GNU 默认 GREP_COLORS 配色并输出 ESC[K；-v 的整行不额外着色\n" "  -z / --null-data  记录以 NUL 分隔，输出也以 NUL 终止（-c/-l 仍用换行，\n"
+ "  --include / --exclude  按基名通配过滤文件（后者顺序覆盖前者）；--include 不筛目录\n" "  --exclude-dir  按基名通配跳过目录（含命令行显式给出的目录）\n" "  --exclude-from 文件  从文件逐行读入排除通配，空行忽略；缺文件报错返回 2\n" "  --color[=WHEN] / --colour[=WHEN]  WHEN 为 never、always、auto（--color 不带值等同 auto）；\n" "              auto 仅在 stdout 直接连控制台时着色；匹配红、文件名品红、行号绿、分隔符青，\n" "              使用 GNU 默认 GREP_COLORS 配色并输出 ESC[K；-v 的整行不额外着色；GREP_COLORS/GREP_COLOURS 支持 ms/fn/ln/se 四项（空值关闭，其他键忽略）\n" "  -z / --null-data  记录以 NUL 分隔，输出也以 NUL 终止（-c/-l 仍用换行，\n"
  "             上下文分组分隔符仍为 -- 换行）；\r 与换行在记录内作为普通数据保留",
  "BRE 会自动翻译成 ERE，因此 \\( \\) \\| \\+ \\? 都生效；-P 不支持。\n"
  "空模式（grep ''）匹配所有行，与 GNU 一致。\n"
