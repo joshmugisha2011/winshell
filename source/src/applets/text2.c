@@ -800,7 +800,7 @@ int applet_cut(int argc, char **argv) {
 
 /* -------------------------------------------------------------------- tr */
 
-static void tr_expand(const char *s, int *out, int *n, int max) {
+static int tr_expand(const char *s, int *out, int *n, int max) {
     while (*s && *n < max) {
         int c;
         if (*s == '\\' && s[1]) {
@@ -834,41 +834,51 @@ static void tr_expand(const char *s, int *out, int *n, int max) {
             out[(*n)++] = c;
             continue;
         }
-        /* [:alpha:] and friends: C locale ranges */
+        /* [:alpha:] and friends: C locale, emitted in ascending byte order
+           (the order GNU tr uses when mapping a class to a shorter SET2). */
         if (*s == '[' && s[1] == ':') {
-            static const struct { const char *name; int lo, hi; } cls[] = {
-                {"alpha", 'A', 'Z'}, {"digit", '0', '9'}, {"alnum", 'A', 'Z'},
-                {"upper", 'A', 'Z'}, {"lower", 'a', 'z'}, {"space", ' ', ' '},
-                {"blank", ' ', ' '}, {"punct", '!', '/'}, {"cntrl", 1, 31},
-                {"xdigit", '0', '9'}, {"print", ' ', '~'}, {"graph", '!', '~'},
-            };
             const char *close = strstr(s, ":]");
             if (close) {
                 size_t len = (size_t)(close - (s + 2));
-                for (size_t ci = 0; ci < sizeof(cls) / sizeof(cls[0]); ci++) {
-                    if (strlen(cls[ci].name) != len || strncmp(cls[ci].name, s + 2, len)) continue;
-                    /* classes are written as multi-range unions; keep them small
-                       and exact by emitting only the canonical ranges */
-                    if (!strcmp(cls[ci].name, "alpha")) {
-                        for (int k = 'A'; k <= 'Z' && *n < max; k++) out[(*n)++] = k;
-                        for (int k = 'a'; k <= 'z' && *n < max; k++) out[(*n)++] = k;
-                    } else if (!strcmp(cls[ci].name, "alnum")) {
-                        for (int k = '0'; k <= '9' && *n < max; k++) out[(*n)++] = k;
-                        for (int k = 'A'; k <= 'Z' && *n < max; k++) out[(*n)++] = k;
-                        for (int k = 'a'; k <= 'z' && *n < max; k++) out[(*n)++] = k;
-                    } else if (!strcmp(cls[ci].name, "xdigit")) {
-                        for (int k = '0'; k <= '9' && *n < max; k++) out[(*n)++] = k;
-                        for (int k = 'A'; k <= 'F' && *n < max; k++) out[(*n)++] = k;
-                        for (int k = 'a'; k <= 'f' && *n < max; k++) out[(*n)++] = k;
-                    } else if (!strcmp(cls[ci].name, "space")) {
-                        const char *ws = " \t\n\r\f\v";
-                        for (const char *q = ws; *q && *n < max; q++) out[(*n)++] = (unsigned char)*q;
-                    } else if (!strcmp(cls[ci].name, "print")) {
-                        for (int k = ' '; k <= '~' && *n < max; k++) out[(*n)++] = k;
-                    } else {
-                        for (int k = cls[ci].lo; k <= cls[ci].hi && *n < max; k++) out[(*n)++] = k;
-                    }
-                    break;
+                const char *name = s + 2;
+                if (len == 5 && !strncmp(name, "alpha", 5)) {
+                    for (int k = 'A'; k <= 'Z' && *n < max; k++) out[(*n)++] = k;
+                    for (int k = 'a'; k <= 'z' && *n < max; k++) out[(*n)++] = k;
+                } else if (len == 5 && !strncmp(name, "alnum", 5)) {
+                    for (int k = '0'; k <= '9' && *n < max; k++) out[(*n)++] = k;
+                    for (int k = 'A'; k <= 'Z' && *n < max; k++) out[(*n)++] = k;
+                    for (int k = 'a'; k <= 'z' && *n < max; k++) out[(*n)++] = k;
+                } else if (len == 6 && !strncmp(name, "xdigit", 6)) {
+                    for (int k = '0'; k <= '9' && *n < max; k++) out[(*n)++] = k;
+                    for (int k = 'A'; k <= 'F' && *n < max; k++) out[(*n)++] = k;
+                    for (int k = 'a'; k <= 'f' && *n < max; k++) out[(*n)++] = k;
+                } else if (len == 5 && !strncmp(name, "digit", 5)) {
+                    for (int k = '0'; k <= '9' && *n < max; k++) out[(*n)++] = k;
+                } else if (len == 5 && !strncmp(name, "upper", 5)) {
+                    for (int k = 'A'; k <= 'Z' && *n < max; k++) out[(*n)++] = k;
+                } else if (len == 5 && !strncmp(name, "lower", 5)) {
+                    for (int k = 'a'; k <= 'z' && *n < max; k++) out[(*n)++] = k;
+                } else if (len == 5 && !strncmp(name, "space", 5)) {
+                    static const char ws[] = "\t\n\v\f\r ";
+                    for (const char *q = ws; *q && *n < max; q++) out[(*n)++] = (unsigned char)*q;
+                } else if (len == 5 && !strncmp(name, "blank", 5)) {
+                    out[(*n)++] = '\t';
+                    if (*n < max) out[(*n)++] = ' ';
+                } else if (len == 5 && !strncmp(name, "punct", 5)) {
+                    static const int ranges[][2] = {{'!', '/'}, {':', '@'}, {'[', '`'}, {'{', '~'}};
+                    for (size_t ri = 0; ri < sizeof ranges / sizeof ranges[0]; ri++)
+                        for (int k = ranges[ri][0]; k <= ranges[ri][1] && *n < max; k++)
+                            out[(*n)++] = k;
+                } else if (len == 5 && !strncmp(name, "cntrl", 5)) {
+                    for (int k = 0; k < 32 && *n < max; k++) out[(*n)++] = k;
+                    if (*n < max) out[(*n)++] = 127;
+                } else if (len == 5 && !strncmp(name, "print", 5)) {
+                    for (int k = ' '; k <= '~' && *n < max; k++) out[(*n)++] = k;
+                } else if (len == 5 && !strncmp(name, "graph", 5)) {
+                    for (int k = '!'; k <= '~' && *n < max; k++) out[(*n)++] = k;
+                } else {
+                    errf("tr: invalid character class '%.*s'\n", (int)len, name);
+                    return -1;
                 }
                 s = close + 2;
                 continue;
@@ -878,11 +888,17 @@ static void tr_expand(const char *s, int *out, int *n, int max) {
         if (*s == '-' && s[1]) {
             s++;
             int hi = (unsigned char)*s++;
+            if (hi < c) {
+                errf("tr: range-endpoints of '%c-%c' are in reverse collating sequence order\n",
+                     c, hi);
+                return -1;
+            }
             for (int k = c; k <= hi && *n < max; k++) out[(*n)++] = k;
         } else {
             out[(*n)++] = c;
         }
     }
+    return 0;
 }
 
 /* tr — 字符转换或删除。
@@ -893,6 +909,16 @@ int applet_tr(int argc, char **argv) {
     int del = 0, squeeze = 0, complement = 0, truncate_set = 0;
     int i = 1;
     for (; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { i++; break; }
+        if (strcmp(argv[i], "--delete") == 0) { del = 1; continue; }
+        if (strcmp(argv[i], "--squeeze-repeats") == 0) { squeeze = 1; continue; }
+        if (strcmp(argv[i], "--complement") == 0) { complement = 1; continue; }
+        if (strcmp(argv[i], "--truncate-set1") == 0) { truncate_set = 1; continue; }
+        if (strncmp(argv[i], "--", 2) == 0 && argv[i][2]) {
+            errf("tr: unrecognized option '%s'\n", argv[i]);
+            errf("Try 'tr --help' for more information.\n");
+            return 1;
+        }
         if (argv[i][0] != '-' || !argv[i][1]) break;
         for (const char *p = argv[i] + 1; *p; p++) {
             switch (*p) {
@@ -903,12 +929,14 @@ int applet_tr(int argc, char **argv) {
             case 'C': complement = 1; break;
             default:
                 errf("tr: invalid option -- '%c'\n", *p);
+                errf("Try 'tr --help' for more information.\n");
                 return 1;
             }
         }
     }
     if (i >= argc) {
         errf("tr: missing operand\n");
+        errf("Try 'tr --help' for more information.\n");
         return 1;
     }
     /* GNU tr 从不读文件参数：多余的参数一律报错。删+压时允许第二个空集合。 */
@@ -940,8 +968,8 @@ int applet_tr(int argc, char **argv) {
     }
     int set1[512], set2[512];
     int n1 = 0, n2 = 0;
-    tr_expand(argv[i], set1, &n1, 512);
-    if (i + 1 < argc) tr_expand(argv[i + 1], set2, &n2, 512);
+    if (tr_expand(argv[i], set1, &n1, 512) < 0) return 1;
+    if (i + 1 < argc && tr_expand(argv[i + 1], set2, &n2, 512) < 0) return 1;
     /* -t：把 SET1 截断到与 SET2 等长，后面的字符不参与映射 */
     if (truncate_set && !del && n2 > 0 && n1 > n2) n1 = n2;
     int map[256];
@@ -952,42 +980,70 @@ int applet_tr(int argc, char **argv) {
     if (complement)
         for (int k = 0; k < 256; k++) in1[k] = (unsigned char)!in1[k];
     if (!del && n2 > 0) {
+        /* GNU maps SET1 characters in the order they were specified, not in
+           ascending byte order; `tr cba 123` must turn c->1, b->2, a->3.
+           For -c the complement itself is enumerated in byte order. */
         int idx = 0;
-        for (int k = 0; k < 256; k++) {
-            if (!in1[k]) continue;
-            map[k] = set2[idx < n2 ? idx : n2 - 1] & 0xFF;
-            idx++;
+        if (complement) {
+            for (int k = 0; k < 256; k++) {
+                if (!in1[k]) continue;
+                map[k] = set2[idx < n2 ? idx : n2 - 1] & 0xFF;
+                idx++;
+            }
+        } else {
+            for (int k = 0; k < n1; k++) {
+                int ch = set1[k] & 0xFF;
+                map[ch] = set2[idx < n2 ? idx : n2 - 1] & 0xFF;
+                idx++;
+            }
         }
     }
-    strbuf in;
-    sb_init(&in);
-    read_stdin_all(&in);
-    /* GNU 只压缩“集合里的字符”的重复：平移时看 SET2，删除/单操作数时看 SET1。
-       把所有字符一律折叠会把 "66" 这种正常重复也吃掉。 */
+    /* GNU squeezes repeats of the last SET given: SET2 when present, else
+       SET1 (or its complement with -c). This also applies with -d. */
     int sq[256];
     memset(sq, 0, sizeof(sq));
     if (squeeze) {
-        if (!del && n2 > 0) {
+        if (n2 > 0) {
             for (int k = 0; k < n2; k++) sq[set2[k] & 0xFF] = 1;
         } else {
             for (int k = 0; k < 256; k++) sq[k] = in1[k];
         }
     }
+    /* Stream in 64 KiB chunks and flush each converted chunk so `tr` behaves
+       as a live filter in pipelines and coprocesses instead of waiting for
+       EOF before emitting anything. Squeeze state (`prev`) survives chunks. */
     strbuf outb;
     sb_init(&outb);
+    char buf[65536];
     int prev = -1;
-    for (size_t k = 0; k < in.len; k++) {
-        int c = (unsigned char)in.data[k];
-        if (del && in1[c]) continue;
-        if (!del) c = map[c];
-        if (squeeze && c == prev && sq[c]) continue;
-        sb_addc(&outb, (char)c);
-        prev = c;
+    int status = 0;
+    for (;;) {
+        size_t got = 0;
+        int rc = fs_read_chunk(ws_io->in, buf, sizeof buf, &got);
+        if (rc < 0) {
+            errf("tr: %s\n", ws_strerror());
+            status = 1;
+            break;
+        }
+        if (rc == 0) break;
+        for (size_t k = 0; k < got; k++) {
+            int c = (unsigned char)buf[k];
+            if (del && in1[c]) continue;
+            if (!del) c = map[c];
+            if (squeeze && c == prev && sq[c]) continue;
+            sb_addc(&outb, (char)c);
+            prev = c;
+        }
+        if (outb.len) {
+            io_write(ws_io, 0, outb.data, outb.len);
+            io_flush(ws_io);
+            outb.len = 0;
+        }
+        if (ws_pipe_broken()) { status = 141; break; }
+        if (ws_cancel_requested()) { status = 130; break; }
     }
-    io_write(ws_io, 0, outb.data ? outb.data : "", outb.len);
-    sb_free(&in);
     sb_free(&outb);
-    return 0;
+    return status;
 }
 
 /* ---------------------------------------------------------- tac / rev / nl */

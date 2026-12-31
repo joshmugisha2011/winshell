@@ -383,6 +383,45 @@ if ($LASTEXITCODE -ne 1 -or $dynBad -notmatch 'ambiguous redirect') {
     throw "dynamic fd redirect error check failed: exit=$LASTEXITCODE output=$dynBad"
 }
 
+Write-Host '[verify] tr mapping order, squeeze set, classes and streaming (1.3.15)' -ForegroundColor Cyan
+$trCmd = @'
+printf 'a  b\tc\n' | tr -s '[:space:]'
+echo "---"
+printf 'abc' | tr 'cba' '123'
+echo
+echo "---"
+printf 'aabbccddeeff\n' | tr -ds 'a' 'b'
+echo "---"
+printf 'a1! b2?' | tr '[:punct:]' '*'
+echo
+coproc tr a-z A-Z
+echo hello >&${COPROC[1]}
+read -r l <&${COPROC[0]}
+echo "resp=$l"
+eval "exec ${COPROC[1]}>&-"
+wait
+echo done=$?
+'@
+$trFile = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_tr_verify_$PID.sh")
+try {
+    [IO.File]::WriteAllText($trFile, $trCmd, (New-Object Text.UTF8Encoding($false)))
+    $trOut = (& $shell $trFile 2>&1 | Out-String).Trim()
+    $trExpected = @("a b`tc", '---', '321', '---', 'bccddeeff', '---', 'a1* b2*', 'resp=HELLO', 'done=0') -join "`n"
+    if ($LASTEXITCODE -ne 0 -or ($trOut -replace "`r`n", "`n") -ne $trExpected) {
+        throw "tr regression failed: exit=$LASTEXITCODE output=$trOut"
+    }
+} finally {
+    Remove-Item -LiteralPath $trFile -Force -ErrorAction SilentlyContinue
+}
+$trBadClass = (& $shell -c "tr '[:bogus:]' a < /dev/null" 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 1 -or $trBadClass -notmatch 'invalid character class') {
+    throw "tr invalid class check failed: exit=$LASTEXITCODE output=$trBadClass"
+}
+$trBadRange = (& $shell -c "tr 'z-a' a < /dev/null" 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 1 -or $trBadRange -notmatch 'reverse collating sequence order') {
+    throw "tr reverse range check failed: exit=$LASTEXITCODE output=$trBadRange"
+}
+
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

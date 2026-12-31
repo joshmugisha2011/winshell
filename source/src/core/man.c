@@ -428,12 +428,16 @@ static const ws_doc g_docs[] = {
  "-f 会保留空字段：a::b 的 -f2 输出空行。", "paste(1) awk(1) join(1)"},
 
 {"tr", "替换或删除字符",
- "tr [-dsc] 集合1 [集合2]",
- "逐字节映射字符，常用于大小写转换与删字符。",
- "  -d  删除集合1里的字符\n"
- "  -s  压缩连续重复字符\n"
- "  -c  取集合1的补集",
- "支持 a-z 区间与 \\n \\t \\\\ 等转义。", "sed(1) expand(1)"},
+ "tr [-dsctC] [--delete] [--squeeze-repeats] [--complement] [--truncate-set1] 集合1 [集合2]",
+ "按字节映射、删除或压缩字符，逐块流式读取并刷新输出，可用于管道与协进程。",
+ "  -d / --delete  删除集合1里的字符\n"
+ "  -s / --squeeze-repeats  压缩最后给出的集合里的连续重复字符（有集合2用集合2，否则用集合1或其补集）\n"
+ "  -c / -C / --complement  取集合1的补集\n"
+ "  -t / --truncate-set1  把集合1截断到与集合2等长\n"
+ "  --  结束选项",
+ "支持 a-z 区间、\\n \\t \\\\ 等转义与 [:alpha:]、[:digit:]、[:space:]、[:punct:]、[:cntrl:] 等 C locale 字符类；\n"
+ "映射按集合1的书写顺序而不是字节序（tr cba 123 把 c/b/a 依次映到 1/2/3），与 GNU tr 一致；\n"
+ "反转区间或未知字符类报错并返回 1。", "sed(1) expand(1)"},
 
 {"tac", "倒序输出文件",
  "tac [文件...]",

@@ -417,4 +417,14 @@ nameref（\code{declare -n r=目标}）支持引用链最多 32 层、数组下�
 
 验证方面：与 Git Bash 5.3.15 对拍匿名 \code{coproc cat} 往返、\code{read -u}、\code{\$COPROC\_PID = \$!}、两个命名协进程交错读写、函数/子 shell 体与 EOF 返回 1，共 10 行输出与退出码逐字一致；另测 6 个协进程上限与第 7 个报错、外部程序命令、管道体、缺失命令语法错误、\code{read -u} 缺参/坏描述符与动态目标非数字错误。\code{scripts/verify.ps1} 新增 1.3.14 回归块；\code{scripts/verify.ps1 -NoBuild} 全部通过（\code{man --verify} 161 条、\code{winshelld --selftest} 6/6）；\code{WS\_MEMCHECK=2}/\code{WS\_ARC=1} 下协进程工作负载为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, ... 0 bad, 0 cyclic}。\code{man coproc}/\code{man read}/\code{man exec}/\code{man sh}、README、第 12、14 章与回归脚本同步更新；版本统一升为 1.3.14 / 1.3.14.0，安装包与说明书重建并核对体积与摘要。
 
+\subsubsection{第四十三轮：tr 映射顺序、压缩集合、字符类与流式处理（1.3.15）}
+
+这一轮修复 \code{tr} 的几处语义缺陷并把它改为流式过滤器。最严重的是映射顺序：原实现先把 SET1 放进 256 位图，再从 0 到 255 升序扫描生成映射，因此非升序的 SET1 会错位，例如 \code{tr cba 123} 会把 a→1、b→2、c→3，而 GNU tr 按 SET1 书写顺序把 c→1、b→2、a→3。现在非补集映射直接遍历 SET1 序列（重复字符后者覆盖前者），\code{-c} 的补集仍按字节序枚举。
+
+压缩集合方面，\code{-d -s} 同用时原实现总是用 SET1 做压缩集合，导致 \code{tr -ds a b} 不压缩 b；GNU 规则是压缩最后给出的集合：有 SET2 就用 SET2，否则用 SET1（\code{-c} 时用其补集）。字符类也补齐为 C locale 精确集合：\code{[:space:]} 按升序字节（tab、换行、纵向制表、换页、回车、空格）输出，\code{[:punct:]} 覆盖四段 ASCII 标点，\code{[:cntrl:]} 包含 0..31 与 127，\code{[:blank:]} 包含 tab 与空格；未知字符类报 \code{invalid character class}，反转区间报 \code{reverse collating sequence order}，均返回 1。选项新增 \code{--} 与 \code{--delete}、\code{--squeeze-repeats}、\code{--complement}、\code{--truncate-set1}，未知长选项报错。
+
+流式处理方面，\code{applet\_tr()} 不再用 \code{read\_stdin\_all()} 一次读完，而是以 64 KiB 分块调用 \code{fs\_read\_chunk()}，跨块保留压缩用的前一字符状态，每块转换后 \code{io\_write()} 并 \code{io\_flush()}；管道或协进程中能立即输出，断管返回 141、取消返回 130。这样 \code{coproc tr a-z A-Z} 可以直接与父 shell 交互往返。
+
+验证方面：与 GNU tr（Git Bash）做 23 组差分（大小写、删除、压缩、\code{-ds}、补集、\code{-cs}、字符类、\code{-t}、\code{cba}/hello 等乱序 SET1、\code{--delete} 与 \code{--}、反斜杠转义），输出与退出码全部一致；\code{tr -s a} 在 65,535 个 a 跨 64 KiB 块边界的压缩结果与 GNU 一致；\code{coproc tr} 两轮交互与 \code{yes aaa | tr a-z A-Z | head -n 1} 断管均正常。\code{scripts/verify.ps1} 新增 1.3.15 回归块；\code{verify.ps1 -NoBuild} 全部通过（\code{man --verify} 161 条、\code{winshelld --selftest} 6/6）；\code{WS\_MEMCHECK=2}/\code{WS\_ARC=1} 下工作负载为 \code{heap: 0 live blocks, 0 bytes, 0 bad frees} 与 \code{arc: 0 live, ... 0 bad, 0 cyclic}。\code{man tr}、README、第 12 章与回归脚本同步更新；版本统一升为 1.3.15 / 1.3.15.0，安装包与说明书重建并核对体积与摘要。
+
 % ================================================================ 第 7 章
