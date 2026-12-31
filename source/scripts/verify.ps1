@@ -868,6 +868,35 @@ try {
 } finally {
     Remove-Item -LiteralPath $sp -Recurse -Force -ErrorAction SilentlyContinue
 }
+Write-Host '[verify] grep -z/--null-data streaming NUL records (1.3.23)' -ForegroundColor Cyan
+$gp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_g_$PID")
+[IO.Directory]::CreateDirectory($gp) | Out-Null
+$gzf = [IO.Path]::Combine($gp, 'z.bin'); $go = [IO.Path]::Combine($gp, 'zout.bin')
+$gu8 = New-Object Text.UTF8Encoding($false)
+function Get-AsciiHex([byte[]]$b) { return [Convert]::ToHexString($b) }
+try {
+    [IO.File]::WriteAllBytes($gzf, $gu8.GetBytes("alpha`0beta`0gamma alpha`0last no nul")) | Out-Null
+    $gpw = $gp -replace '\\', '/'
+    $gchecks = @(
+        @("grep -z alpha z.bin", '616C7068610067616D6D6120616C70686100'),
+        @("grep -zn alpha z.bin", '313A616C70686100333A67616D6D6120616C70686100'),
+        @("grep -zo 'a[a-z]*' z.bin", '616C706861006100616D6D6100616C7068610061737400'),
+        @("grep -z -c alpha z.bin", '320A'),
+        @("grep -z -v beta z.bin", '616C7068610067616D6D6120616C706861006C617374206E6F206E756C00'),
+        @("grep -z -A 1 alpha z.bin", '616C70686100626574610067616D6D6120616C706861006C617374206E6F206E756C00'),
+        @("grep -z -l alpha z.bin", '7A2E62696E0A'),
+        @("grep --null-data beta z.bin", '6265746100'),
+        @("grep -z -x 'last no nul' z.bin", '6C617374206E6F206E756C00')
+    )
+    foreach ($gc in $gchecks) {
+        $raw = & $shell -c "cd '$gpw'; $($gc[0]) > zout.bin" 2>$null
+        if ($LASTEXITCODE -ne 0) { throw "grep -z check failed for [$($gc[0])]: exit=$LASTEXITCODE" }
+        $hex = Get-AsciiHex ([IO.File]::ReadAllBytes($go))
+        if ($hex -ne $gc[1]) { throw "grep -z output mismatch for [$($gc[0])]: got=$hex want=$($gc[1])" }
+    }
+} finally {
+    Remove-Item -LiteralPath $gp -Recurse -Force -ErrorAction SilentlyContinue
+}
 if ($Proof) {
     $lake = Get-Command lake -ErrorAction SilentlyContinue
     if (-not $lake) { throw 'Proof check requested, but lake was not found in PATH' }

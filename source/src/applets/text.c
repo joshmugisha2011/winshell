@@ -678,8 +678,36 @@ typedef struct {
     int silent; /* -s: 打开失败时不打印诊断 */
     int treat_binary; /* -a: 把二进制文件当文本处理 */
     int ignore_binary; /* -I: 跳过含 NUL 的二进制文件 */
+    int zero;   /* -z/--null-data: 以 NUL 分隔记录并输出 NUL 终止符 */
     int err;    /* 曾经有文件打开失败，退出码要变成 2 */
 } grepopts;
+
+/* -z：读取一条 NUL 分隔记录。与 uniq 的 NUL 读取相同，不剥离 CR（在 -z 下
+   CR 与换行都只是普通数据）；文件末尾无 NUL 的最后一条记录也要返回。 */
+static int grep_read_nul(text_reader *r, strbuf *line) {
+    sb_reset(line);
+    for (;;) {
+        size_t avail = r->len - r->pos;
+        if (avail) {
+            const char *start = r->buf + r->pos;
+            const char *z = (const char *)memchr(start, '\0', avail);
+            if (z) {
+                sb_add(line, start, (size_t)(z - start));
+                r->pos += (size_t)(z - start) + 1;
+                return 1;
+            }
+            sb_add(line, start, avail);
+            r->pos = r->len = 0;
+        }
+        if (r->eof) return line->len ? 1 : 0;
+        size_t got = 0;
+        int rc = fs_read_chunk(r->h, r->buf, sizeof r->buf, &got);
+        if (rc < 0) return -1;
+        if (rc == 0) { r->eof = 1; continue; }
+        r->len = got;
+        r->pos = 0;
+    }
+}
 
 /* translate a POSIX basic regular expression into the extended form this engine
    understands: \( \) \| \+ \? \{ \} become operators, unescaped ones stay literal */
@@ -789,11 +817,12 @@ static int grep_find(regex *re, const char *line, size_t len, int word, int line
 /* text_reader 声明在 ws.h、实现在 helpers.c：grep/sed/awk 共用分块逐行读取。 */
 
 static void grep_s_print(const char *label, long lineno, int line_no, char sep,
-                         const char *text, size_t len) {
+                         const char *text, size_t len, int zero) {
     if (label) outf("%s%c", label, sep);
     if (line_no) outf("%ld%c", lineno, sep);
     io_write(ws_io, 0, text, len);
-    out("\n");
+    if (zero) io_write(ws_io, 0, "\0", 1);
+    else out("\n");
 }
 
 static void grep_s_only(regex *re, const char *line, size_t len, const char *label, long lineno,
@@ -812,7 +841,8 @@ static void grep_s_only(regex *re, const char *line, size_t len, const char *lab
         if (label) outf("%s:", label);
         if (o->line_no) outf("%ld:", lineno);
         io_write(ws_io, 0, line + m.start, (size_t)(m.end - m.start));
-        out("\n");
+        if (o->zero) io_write(ws_io, 0, "\0", 1);
+        else out("\n");
         from = (size_t)m.end;
     }
 }
@@ -851,7 +881,7 @@ static void grep_s_push_before(grep_s_state *g, const char *text, size_t len, lo
 
 static void grep_s_context(grep_s_state *g, long num, const char *text, size_t len, char sep) {
     if (g->last_printed >= 0 && num > g->last_printed + 1) out("--\n");
-    grep_s_print(g->label, num, g->o->line_no, sep, text, len);
+    grep_s_print(g->label, num, g->o->line_no, sep, text, len, g->o->zero);
     g->last_printed = num;
 }
 
@@ -880,7 +910,7 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
     sb_init(&line);
     int binary_skip = 0;
     for (;;) {
-        int rr = text_reader_line(&r, &line, NULL);
+        int rr = o->zero ? grep_read_nul(&r, &line) : text_reader_line(&r, &line, NULL);
         if (rr < 0) {
             if (label) errf("grep: %s: %s\n", label, ws_strerror());
             else errf("grep: %s\n", ws_strerror());
@@ -888,7 +918,7 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
             break;
         }
         if (rr == 0) break;
-        if (o->ignore_binary && r.has_nul) {
+        if (o->ignore_binary && !o->zero && r.has_nul) {
             g.found = 0;
             binary_skip = 1;
             break;
@@ -896,7 +926,7 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
         g.lineno++;
         const char *text = sb_cstr(&line);
         /* -a 按字节长度匹配与输出，NUL 不再截断；普通文本模式保持原语义 */
-        size_t llen = o->treat_binary ? line.len : strlen(text);
+        size_t llen = (o->treat_binary || o->zero) ? line.len : strlen(text);
         if (g.stopped) {
             if (g.after_left > 0) {
                 grep_s_context(&g, g.lineno, text, llen, '-');
@@ -922,7 +952,7 @@ static int grep_handle_stream(HANDLE h, regex *re, const char *label, grepopts *
                 g.after_left = o->after;
             } else if (!o->quiet && !o->count && !o->files_with && !o->files_without) {
                 if (o->only) grep_s_only(re, text, llen, label, g.lineno, o);
-                else grep_s_print(label, g.lineno, o->line_no, ':', text, llen);
+                else grep_s_print(label, g.lineno, o->line_no, ':', text, llen, o->zero);
             }
             if (o->quiet || o->files_with || o->files_without) stop_now = 1;
             if (o->max > 0 && g.found >= o->max) {
@@ -1029,6 +1059,7 @@ int applet_grep(int argc, char **argv) {
             i++;
             break;
         }
+        if (strcmp(argv[i], "--null-data") == 0) { o.zero = 1; continue; }
         if (argv[i][0] == '-' && isdigit((unsigned char)argv[i][1])) {
             int n = atoi(argv[i] + 1); /* -NUM = -C NUM */
             o.before = o.after = n;
@@ -1095,6 +1126,7 @@ int applet_grep(int argc, char **argv) {
             case 's': o.silent = 1; break;
             case 'a': o.treat_binary = 1; o.ignore_binary = 0; break;
             case 'I': o.ignore_binary = 1; o.treat_binary = 0; break;
+            case 'z': o.zero = 1; break;
             default:
                 errf("grep: invalid option -- '%c'\n", *p);
                 return 2;
