@@ -162,7 +162,7 @@ static inline int ws_wputenv(const wchar_t *name, const wchar_t *value) {
 }
 
 #ifndef WS_VERSION
-#define WS_VERSION "1.3.27"
+#define WS_VERSION "1.4.0"
 #endif
 
 /* ------------------------------------------------------------------ memory */

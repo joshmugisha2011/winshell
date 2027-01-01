@@ -988,7 +988,7 @@ try {
 } finally {
     Remove-Item -LiteralPath $ep -Recurse -Force -ErrorAction SilentlyContinue
 }
-Write-Host '[verify] grep -b byte offsets with color/z/context (1.3.27)' -ForegroundColor Cyan
+Write-Host '[verify] grep -b byte offsets with color/z/context (1.4.0)' -ForegroundColor Cyan
 $bp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winshell_b_$PID")
 [IO.Directory]::CreateDirectory($bp) | Out-Null
 $bu8 = New-Object Text.UTF8Encoding($false)
